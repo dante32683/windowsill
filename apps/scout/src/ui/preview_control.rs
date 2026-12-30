@@ -325,7 +325,7 @@ impl Popup {
         let Some(open) = self.deck.current().map(|card| card.tag.clone()) else {
             return;
         };
-        if self.rows.is_empty() {
+        if self.devices.active || self.rows.is_empty() {
             self.close_preview();
         } else if self.painted_generation == self.generation && self.pending.is_none() {
             let selected = self

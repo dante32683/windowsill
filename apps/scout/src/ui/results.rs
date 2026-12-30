@@ -7,20 +7,24 @@ impl Popup {
         if self.browse.path.is_some() && !self.field.has_context() {
             self.browse.remove(&mut self.field);
         }
-        match content::mode(
-            &self.field.query(),
-            self.browse.path.as_deref(),
-            self.index.backend(),
-        ) {
+        let text = self.field.query();
+        if self.browse.path.is_none()
+            && let Some(query) = crate::portable::query(&text)
+        {
+            return self.submit_devices(query);
+        }
+        self.leave_devices();
+        match content::mode(&text, self.browse.path.as_deref(), self.index.backend()) {
             content::Mode::Name => self.content.stop(),
             other => return self.submit_content(other),
         }
-        self.generation =
-            self.worker
-                .submit_scoped(self.field.query(), RESULTS, self.browse.path.clone());
+        let empty = text.trim().is_empty();
+        self.generation = self
+            .worker
+            .submit_scoped(text, RESULTS, self.browse.path.clone());
         self.icon_loader.replace([]);
         self.pending_icons.clear();
-        if self.browse.path.is_none() && self.field.query().trim().is_empty() {
+        if self.browse.path.is_none() && empty {
             self.rows.clear();
         }
         // A press belongs to the result object under it, so changing the query cancels it.
@@ -73,8 +77,12 @@ impl Popup {
     pub(super) fn tick(&mut self) -> Result<()> {
         self.release_expired_graphics();
         let dt = self.clock.seconds();
+        if self.devices.active && (self.visible || self.revealing) {
+            self.drain_devices();
+        }
         // Leave completed replies queued while hidden; retention can reopen an in-flight search.
         if (self.visible || self.revealing)
+            && !self.devices.active
             && let Ok(reply) = self.worker.try_recv()
             && reply.generation == self.generation
         {

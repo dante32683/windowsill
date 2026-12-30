@@ -3,6 +3,8 @@ mod config;
 mod grep_command;
 mod grep_worker;
 #[cfg(windows)]
+mod portable;
+#[cfg(windows)]
 mod ui;
 
 /// Every positive wait in a test takes this bound: it exists only to end a hang, so it is long enough for a loaded
@@ -82,6 +84,15 @@ impl Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Search a snapshot of USB phones and cameras. Only file names and metadata are read.
+    #[cfg(windows)]
+    Devices {
+        #[arg(default_value = "*")]
+        text: String,
+        /// Return only aggregate counts. Never print a device or file name.
+        #[arg(long)]
+        count: bool,
+    },
     /// Toggle the resident search popup.
     Show,
     /// Start the resident with the global key, without showing the popup (used at sign-in).
@@ -312,6 +323,8 @@ fn run() -> Result<()> {
         Some(Command::Index {
             command: IndexCommand::Status,
         }) => return index_status(),
+        #[cfg(windows)]
+        Some(Command::Devices { text, count }) => return portable::list(text, *count),
         Some(Command::Grep(arguments)) => return grep_command::run(arguments),
         Some(Command::GrepWorker(arguments)) => return grep_worker::run(arguments),
         Some(Command::Files {
@@ -370,6 +383,8 @@ fn run() -> Result<()> {
         | Command::GrepWorker(_) => {
             anyhow::bail!("the index service requires Windows")
         }
+        #[cfg(windows)]
+        Command::Devices { .. } => unreachable!("handled before loading the index"),
         Command::Pick { path, query } => engine.history.pick(&path, &query)?,
         Command::Query {
             text,

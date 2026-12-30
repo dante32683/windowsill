@@ -20,6 +20,22 @@ There is also a command for scripts:
 & "$env:ProgramFiles\Scout\scout.com" query "example README.md" --plain
 ```
 
+## Search a USB phone or camera
+
+Unlock the device and allow USB file access. Use File Transfer on Android or a camera's MTP or PTP mode.
+What you can search depends on what Windows exposes. On iPhone this generally means photos and videos.
+
+- In Win+F, type `device: *.jpg`, `device: DCIM IMG_` or `device: *`. The first 100 matches appear as Scout reads names.
+- Use a file type, `size:`, `-word` or a wildcard to narrow results. Folders, date filters and file contents are unavailable.
+- Press Enter or click a result to **save a copy** in a new file on a local disk. Scout checks the device file's identity and size.
+  Some devices omit those details. Their files are searchable but cannot be copied with Scout.
+- Close the popup to discard the list. A device change clears the results. Edit the search to refresh them.
+- In a terminal, run `scout.com devices "*.jpg"`. Add `--count` for totals without device or file names.
+
+Only an explicit device search starts discovery. Scout reads metadata in the background and keeps a bounded snapshot in RAM.
+Large, locked or inaccessible collections can return partial results. The service and search history never receive this list.
+Connecting a device does not automatically copy files, and Scout never writes to a phone or camera.
+
 ## Install
 
 Use the [windowsill installer](../../README.md#install), or [build it from source](../../docs/install.md).

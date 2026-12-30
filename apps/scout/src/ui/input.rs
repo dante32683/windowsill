@@ -40,13 +40,20 @@ impl Popup {
         self.dirty = true;
     }
     pub(super) fn selected_path(&self) -> Option<String> {
-        if self.painted_generation != self.generation || self.pending.is_some() {
+        if self.devices.active
+            || self.painted_generation != self.generation
+            || self.pending.is_some()
+        {
             return None;
         }
         self.rows.get(self.selected).map(|r| r.file.path.clone())
     }
     /// Starts `action` on the selected row's file (`action_on`).
     pub(super) fn action(&mut self, action: Action) -> Result<()> {
+        if self.devices.active {
+            self.device_action(action);
+            return Ok(());
+        }
         let Some(path) = self.selected_path() else {
             return Ok(());
         };
@@ -171,6 +178,9 @@ impl Popup {
         }
     }
     pub(super) fn menu(&mut self, more: bool, anchor: Option<(f32, f32)>) -> Result<()> {
+        if self.devices.active && !more {
+            return Ok(());
+        }
         // A menu opened by key over a resting pointer covers what the tooltip names.
         self.more_tip.hide();
         let startup_on = if more { startup::enabled() } else { false };
@@ -390,6 +400,7 @@ impl Popup {
             Event::Show => self.open()?,
             Event::Reveal(token) => self.reveal(token)?,
             Event::Tick => self.tick()?,
+            Event::DevicesChanged => self.device_change(),
             Event::DpiChanged(dpi) => self.dpi_changed(dpi)?,
             Event::Outside => self.leave(),
             Event::Deactivated => {
@@ -667,6 +678,9 @@ impl Popup {
         Ok(true)
     }
     pub(super) fn dump_diagnostics(&self) {
+        if self.devices.active {
+            return;
+        }
         if std::env::var_os("SCOUT_DIAGNOSTICS").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return;
         }

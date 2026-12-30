@@ -83,6 +83,7 @@ impl Popup {
             cold_open: false,
             palette,
             scale: 0.0,
+            devices: devices::Devices::default(),
             worker: QueryWorker::with_wake(engine, {
                 let wake = wake_endpoint.clone();
                 move || wake.post()
@@ -564,6 +565,10 @@ impl Popup {
         // Cards pinned beside the popup stop being a sidebar: they move and resize like Peep's from now on.
         self.deck.free_kept();
         // Closing the popup kills a content search's helper (plan, "Cancelling as the user types").
+        if self.devices.active {
+            self.leave_devices();
+            self.field.clear();
+        }
         self.content.hide();
         self.visible = false;
         self.revealing = false;
