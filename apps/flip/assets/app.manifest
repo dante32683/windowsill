@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="Flip" type="win32"/>
+  <!-- flipw.exe's manifest. Common Controls 6: sill::about::confirm's task dialog, which the About card's Clear asks
+       (TaskDialogIndirect exists only there; without this dependency flipw fails to start), and Windows' current
+       look for message boxes. DPI awareness is set in code (main.rs), and the package identity comes from
+       pkg/AppxManifest.xml, so neither is here. -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>

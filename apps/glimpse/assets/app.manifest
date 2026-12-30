@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="Glimpse" type="win32"/>
+  <!-- Common Controls 6: Windows' current look for message boxes, as every app in the suite declares it
+       (sill::about::confirm's task dialog needs it). -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <!-- The install script makes the resident copy by switching the uiAccess attribute below on (a same-length byte
+       patch that must match exactly once) and signing it (scripts/uiaccess-install.psm1). Builds stay plain so
+       exes and tests in target/ start. -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <!-- The segment heap gives back more of what a round of use frees: 0.6 to 1.8 MiB lower idle floors after use
+       on a desktop PC, with the same open times (docs/performance.md, "Idle after use"). -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>

@@ -1,0 +1,66 @@
+[package]
+license = "MIT OR Apache-2.0"
+name = "sill"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Shared UI pieces for the windowsill apps."
+
+[dependencies]
+# The update check's settings switch and GitHub's JSON reply (`update`); both already in the workspace's lock.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-core.workspace = true
+windows-numerics.workspace = true
+windows-future.workspace = true
+windows = { workspace = true, features = [
+    "Foundation",
+    "System",
+    "Graphics",
+    "Graphics_DirectX",
+    "Graphics_Effects",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "UI_ViewManagement",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Already in the workspace's lock (peep-viewer and preview-card test with it).
+tempfile = "3"

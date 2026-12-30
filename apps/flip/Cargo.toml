@@ -1,0 +1,44 @@
+[package]
+license = "MIT OR Apache-2.0"
+name = "flip"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { optional = true, version = "4", features = ["derive"] }
+fast-ssim2 = { version = "0.9.1", optional = true, default-features = false }
+fs2 = "0.4"
+image = { optional = true, version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff", "bmp"] }
+img-parts = { version = "0.4", optional = true }
+jpeg-encoder = { version = "0.7", optional = true }
+libc = { version = "0.2", optional = true }
+libloading = { version = "0.9", optional = true }
+moxcms = { version = "0.8", optional = true }
+mozjpeg-sys = { version = "2.2", optional = true, default-features = false, features = ["unwinding"] }
+oxipng = { version = "10", optional = true, default-features = false, features = ["parallel"] }
+pulldown-cmark = { version = "0.13", optional = true }
+rayon = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4", "serde"] }
+webp = { optional = true, version = "0.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Registry"] }
+
+[features]
+default = ["engine", "presets"]
+engine = ["dep:image", "dep:img-parts", "dep:jpeg-encoder", "dep:libloading", "dep:moxcms", "dep:pulldown-cmark", "dep:rayon", "dep:webp", "dep:clap"]
+# The size presets' extra crates: the SSIMULACRA2 metric of "Smallest, near-identical", and the lossless PNG
+# and JPEG moves of "Smaller, no loss" (apps/flip/docs/design.md). Flip's own binaries keep it on; Stash's
+# dependency turns it off so Paste as does not grow. Without it the lossless PNG and JPEG moves are never made
+# (the file answers "Already as small as it gets") and Smallest is refused.
+presets = ["engine", "dep:fast-ssim2", "dep:libc", "dep:mozjpeg-sys", "dep:oxipng"]
+
+[[bin]]
+name = "flip"
+path = "src/main.rs"
+required-features = ["engine"]

@@ -1,0 +1,1 @@
+Source: https://github.com/voidtools/everything_sdk3 commit 4b4393519f79249e781cf40d1306d20519330c58. Unmodified C source and header; MIT license included.

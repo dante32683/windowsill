@@ -1,0 +1,74 @@
+[package]
+license = "MIT OR Apache-2.0"
+name = "preview-card"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The suite's one preview card (Peep, Scout, and Stash): windows, title row, resize, motion, drawing, and input around Peep's viewer."
+
+[dependencies]
+sill = { path = "../sill" }
+peep-viewer = { path = "../../apps/peep/viewer" }
+# Flip's errors, which Markup's save tells apart (`markup_save.rs`).
+anyhow = "1"
+# Flip's engine: Convert's targets and codecs, Rotate's lossless rewrite, and the undo journal (`docs/actions.md`).
+flip = { path = "../../apps/flip", default-features = false, features = ["engine"] }
+markup = { path = "../markup" }
+# Trim's core and its cutters (`docs/trim.md`).
+trim = { path = "../trim" }
+trim-win = { path = "../trim-win" }
+serde_json = "1"
+# Save as copy writes its file beside the original before the journal publishes it (`markup_save.rs`).
+tempfile = "3"
+# `IIterable`, which the crossfade's effect factory takes its animatable properties in (`src/tree/blend.rs`).
+windows-collections.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
+windows = { workspace = true, features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Effects",
+    "Graphics_DirectX",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "UI_ViewManagement",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Ole",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Sample PNGs for Markup's save tests (Flip already builds it).
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Sample PDFs for Markup's PDF save tests (the markup crate already builds it).
+lopdf = { version = "0.47", default-features = false }
+# `examples/motion_bench.rs` makes its own dispatcher queue, as each host app does; the tree's desktop tests read the
+# composed card back with Windows Graphics Capture (`src/tree/tests.rs`).
+windows = { workspace = true, features = [
+    "System",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_WinRT_Direct3D11",
+] }

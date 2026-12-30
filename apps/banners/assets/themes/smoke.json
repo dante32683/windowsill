@@ -1,0 +1,23 @@
+// Smoke: the sole shipped glass recipe (docs/design.md in the windowsill repo). The card is WinUI's default dark
+// acrylic: tint #2C2C2C at 15% over a luminosity layer of the same gray at 96% (sill::glass) over a blur; the accent
+// marks only selection and emphasis.
+// Rim: a faint even hairline, white 14%, no spec band. Tile: white at 8% over the card (WinUI's
+// ControlFillColorSecondary), the same hairline, a top sheen of 8%.
+// Every field is optional; see ThemeSpec.cs for defaults. Colors: #RRGGBB, #AARRGGBB, accent,
+// accent.dark1-3, accent.light1-3, each with an optional @opacity.
+{
+  "surface": "smoke",
+  "tint": "#2C2C2C",
+  "opacity": 0.15,
+  "rim": { "color": "#FFFFFF@0.14", "spec": 0 },
+  "corner": "round",
+  "width": 360,
+  "density": "comfortable",
+  "fonts": {
+    "family": "Segoe UI Variable Text",
+    "header": { "size": 12, "weight": 400, "color": "#FFFFFF@0.7" },
+    "title":  { "size": 14, "weight": 600, "color": "#FFFFFF" },
+    "body":   { "size": 13, "weight": 400, "color": "#FFFFFF@0.85" }
+  },
+  "icon": { "treatment": "squircle", "tile": "#FFFFFF@0.08", "rim": 0.14, "spec": 0, "wash": 0.08 }
+}

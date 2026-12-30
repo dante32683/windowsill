@@ -1,0 +1,6 @@
+target/
+.step*-progress.md
+__pycache__/
+installer/out/
+# Agent worktrees (git worktree add .claude/worktrees/<name>)
+.claude/worktrees/

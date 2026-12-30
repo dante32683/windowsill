@@ -1,0 +1,22 @@
+[package]
+name = "scout-index-service"
+version = "0.1.0"
+edition = "2024"
+description = "scout-index.exe: the SYSTEM service that serves Scout's native file index over a named pipe"
+
+[features]
+# `console --rebuild-after`: forces a rebuild through scout-index's journal gap injection, for live tests.
+inject = ["scout-index/inject"]
+
+[[bin]]
+name = "scout-index"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+scout-index = { path = ".." }
+scout-index-protocol = { path = "../protocol" }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Services", "Win32_System_Threading"] }

@@ -1,0 +1,11 @@
+[package]
+license = "MIT OR Apache-2.0"
+name = "loadgen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Loads the machine like a developer's builds and disk work while the perf runner times the apps (docs/performance.md)."
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_System_SystemInformation"]

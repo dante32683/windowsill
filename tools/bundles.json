@@ -1,0 +1,42 @@
+{
+  "repo": "dante32683/windowsill",
+  "bundles": {
+    "libheif": {
+      "version": "1.23.7-1",
+      "recipe": "tools/libheif/build.sh",
+      "license": "libheif and libde265 LGPL-3.0-or-later; dav1d and aom BSD-2-Clause; libgcc and libstdc++ GPL-3.0-or-later WITH GCC-exception-3.1; libwinpthread MIT AND BSD-3-Clause (DLL-LICENSES.md)",
+      "tag": "bundles-2026-11-16",
+      "asset": "libheif-1.23.7-1-win-x64.zip",
+      "url": "https://github.com/dante32683/windowsill/releases/download/bundles-2026-11-16/libheif-1.23.7-1-win-x64.zip",
+      "sha256": "be3c477613a9aa2f33b3f216da670a064318d093396742742a211c292e30e551",
+      "source_asset": "libheif-1.23.7-1-sources.zip",
+      "source_url": "https://github.com/dante32683/windowsill/releases/download/bundles-2026-11-16/libheif-1.23.7-1-sources.zip",
+      "source_sha256": "3b51558e613866439fc4e35f2ec6537c1029b1c10410b6c65eb12a6e2a42993b",
+      "files": {
+        "libaom.dll": "13e651628932728e53ed927d49fba57fa9168ec9df7f87f56c89db602bf5f37f",
+        "libdav1d-7.dll": "bbe67862f77c22f6f509684207b5363542e5b52c1a1faa354e12a11d072ad766",
+        "libde265-0.dll": "2f68bea90a116aec63c6d5c5db6ef483166fdc2a09156986f23c90964c33a5d8",
+        "libgcc_s_seh-1.dll": "791ebf66e99c7c1b4ed3666468cec45a0172b4c8942ac6c84c3e9cab3e1b5270",
+        "libheif.dll": "c829cd3dc286265c918039323f10e74751b372e55de2703cd60dac238ae41da8",
+        "libstdc++-6.dll": "4e4822dc4aaa99383f581dae7ab9464ae89346c5ca742f7efbcdebe20b0fe7b5",
+        "libwinpthread-1.dll": "94a9a4e2fe27b4bc827a4b209e9deb4cc3dc34bc025df06b849144f9d4c588f8"
+      }
+    },
+    "ffmpeg": {
+      "version": "8.0.3-2",
+      "recipe": "tools/ffmpeg/build.sh",
+      "license": "GPL-3.0-or-later (--enable-gpl --enable-version3, no --enable-nonfree); redistributable with its notices and the matching source asset",
+      "tag": "bundles-2026-12-21",
+      "asset": "ffmpeg-8.0.3-2-win-x64.zip",
+      "url": "https://github.com/dante32683/windowsill/releases/download/bundles-2026-12-21/ffmpeg-8.0.3-2-win-x64.zip",
+      "sha256": "308e129c3fb34574c5b90f7fe40837b1c83e351884012f5ee9a708bdedcd7de9",
+      "source_asset": "ffmpeg-8.0.3-2-sources.zip",
+      "source_url": "https://github.com/dante32683/windowsill/releases/download/bundles-2026-12-21/ffmpeg-8.0.3-2-sources.zip",
+      "source_sha256": "9d01a356170aabc0e80864e5996db57abc6e90c75dce1736adaaedc079fcd41d",
+      "files": {
+        "ffmpeg.exe": "8d1927a1d5589b371d68f134caaac2be4e55f07b316fdbc341b35b6e7a386169",
+        "ffprobe.exe": "b82470d295f7ad7056379d053a498b7cf125fe0465753e8067ad98ae3d85bb11"
+      }
+    }
+  }
+}

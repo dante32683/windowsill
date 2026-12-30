@@ -1,0 +1,38 @@
+[package]
+name = "scout-index"
+version = "0.1.0"
+edition = "2024"
+description = "Scout's native file index: reads an NTFS volume's $MFT, follows its change journal, and runs Scout's query slice"
+
+[features]
+# Journal gap injection (`follow::Inject`, `Live::inject`), which the churn and live examples use to test the
+# rebuild. Off in the shipping build.
+inject = []
+
+[dependencies]
+anyhow = "1"
+# The saved index's checksum (`persist.rs`); already in the workspace's lock through the image codecs.
+crc32fast = "1"
+# The prototype arena scan (`measure.rs`); already in the workspace's lock.
+memchr = "2"
+rayon = "1"
+scout-index-protocol = { path = "protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The name order's tests compare it with Windows' own (`collate.rs`).
+windows = { workspace = true, features = ["Win32_Globalization"] }
+
+[dev-dependencies]
+# Tests and examples build this crate with the `inject` feature on (a crate may depend on itself for tests);
+# a normal build leaves it off.
+scout-index = { path = ".", features = ["inject"] }
+# The `layout` example maps the name arena from a file; already in the workspace's lock.
+memmap2 = "0.9"
+# The oracle example compares this index with Scout's Everything backend, built the way Scout builds queries.
+scout = { path = ".." }

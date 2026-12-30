@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+  "apps/banners",
+  "apps/flip",
+  "apps/flip/gui",
+  "apps/flip/shell",
+  "apps/glimpse",
+  "apps/peep",
+  "apps/peep/viewer",
+  "apps/scout",
+  "apps/scout/index",
+  "apps/scout/index/protocol",
+  "apps/scout/index/service",
+  "apps/stash",
+  "crates/markup",
+  "crates/preview-card",
+  "crates/sill",
+  "crates/trim",
+  "crates/trim-win",
+  "tools/gfx-floor",
+  "tools/loadgen",
+]
+
+# One version of the windows family for the whole suite. Members write `workspace = true`
+# and list their own features.
+[workspace.dependencies]
+windows = "0.62"
+windows-collections = "0.3"
+windows-core = "0.62"
+windows-future = "0.3"
+windows-numerics = "0.3"
+
+# Shipping profile. panic stays at the default (unwind) because Flip's Explorer DLL and its
+# GUI worker catch panics (apps/flip/shell/src/lib.rs); Cargo can't set panic or lto per package.
+# Ship each app with `cargo build --release -p <crate>`, never --workspace.
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+
+# Flip shipped at opt-level 3 before the merge; its image codecs are CPU-bound.
+[profile.release.package.flip]
+opt-level = 3
+
+# Fast local builds: no LTO, parallel codegen, incremental, and line tables only,
+# which links faster and uses less memory than full debug info.
+[profile.dev]
+lto = false
+codegen-units = 256
+incremental = true
+debug = "line-tables-only"

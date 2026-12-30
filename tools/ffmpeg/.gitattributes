@@ -1,0 +1,2 @@
+# Keep the MSYS2 recipe runnable after a Windows checkout with core.autocrlf=true.
+*.sh text eol=lf

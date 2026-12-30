@@ -1,0 +1,9 @@
+[package]
+license = "MIT OR Apache-2.0"
+name = "trim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Trimming video and audio in place: the smart-cut plan around keyframes, exact WAV cuts, and the seam the cutters plug into (preview-card/docs/trim.md)."
+
+[dependencies]

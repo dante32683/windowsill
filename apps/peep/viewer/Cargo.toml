@@ -1,0 +1,95 @@
+[package]
+license = "MIT OR Apache-2.0"
+name = "peep-viewer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Draws a preview of one file with Direct2D. Built into Peep, and meant for Stash's expand preview too."
+
+[dependencies]
+sill = { path = "../../../crates/sill" }
+resvg = "0.49.0"
+# Already used by usvg; inspect raster headers before resvg allocates decode buffers.
+imagesize = "0.15"
+# resvg decodes the first GIF frame, whose dimensions can differ from the canvas header.
+gif = "0.14"
+# Animated PNG and WebP, which WIC shows only as a still (docs/decisions.md, 2026-11-16). Both were already in the
+# workspace through resvg, Stash, and the markup crate.
+png = "0.18"
+image-webp = "0.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip = { version = "9.5.1", default-features = false }
+tar = { version = "0.4", default-features = false }
+csv = "1"
+# Display columns of CJK and emoji for wrapping the text viewer (already in the tree through resvg).
+unicode-width = "0.2"
+# Windows program, ELF, and Mach-O headers (pure Rust, Apache-2.0 or MIT). Only the readers for those three formats:
+# no archives, compression, writing, or COFF objects. `std` is off: reads go through a capped `ReadRef` (capped.rs).
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "macho", "pe"] }
+# MSIX manifests: already in the tree through resvg, so no new code is linked.
+roxmltree = "0.21"
+windows-core.workspace = true
+windows-future.workspace = true
+windows-numerics.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+# A PDF's outline (its table of contents), which Windows.Data.Pdf can't read (`pdf_outline.rs`; Peep's outline child
+# runs it). Already in the tree through `preview-card` and `markup`, so no new code is linked into Peep, Scout, or
+# Stash.
+lopdf = { version = "0.47", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+# The render test of saved PDF markup (`pdf_render/tests.rs`) writes its marks with the card's own writer.
+markup = { path = "../../../crates/markup" }
+
+[dependencies.windows]
+workspace = true
+features = [
+  "Data_Pdf",
+  "Foundation",
+  "Foundation_Numerics",
+  "Storage",
+  "Storage_Streams",
+  "UI",
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
+  "Win32_Graphics_Imaging_D2D",
+  "Win32_Media_MediaFoundation",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_EnhancedStorage",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_IO",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Registry",
+  "Win32_System_Ioctl",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+  "Win32_System_Variant",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Pdf",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+]

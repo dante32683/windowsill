@@ -1,0 +1,6 @@
+# Size ratchet baseline. Regenerate with ./scripts/check-size.ps1 -Update.
+# Every tracked .rs, .ps1, and .py file over 1,000 lines, with its line count.
+apps/banners/tests/engine.rs 1035
+apps/peep/viewer/src/pe.rs 1103
+apps/stash/src/app.rs 1277
+apps/stash/src/panel.rs 1304
