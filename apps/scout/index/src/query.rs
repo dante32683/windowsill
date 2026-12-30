@@ -405,8 +405,30 @@ impl Store {
         let range = match query.kind {
             Kind::Any if query.size.is_some() => folder_end..flags.len(),
             Kind::Any => 0..flags.len(),
+            Kind::Folders if query.size.is_some() => 0..0,
             Kind::Folders => 0..folder_end,
             Kind::Files | Kind::Extensions(_) => folder_end..flags.len(),
+        };
+        // The base range already enforces the kind (except extensions), and
+        // arena_matches verified the driver term. With no more terms, read only
+        // removal, size if needed, and parent visibility. Delta rows still need
+        // the full predicate, even for a query with a driver.
+        let simple = !matches!(query.kind, Kind::Extensions(_))
+            && checks.len() == usize::from(driver.is_some());
+        let base_matches = |id: u32| {
+            if !simple {
+                return matches(id);
+            }
+            let i = id as usize;
+            if self.base.is_removed(i)
+                || query
+                    .size
+                    .is_some_and(|range| !range.contains(self.base.size.get(i)))
+            {
+                return false;
+            }
+            let parent = self.base.parent[i];
+            parent == NONE || shown(parent)
         };
         let starts: Vec<usize> = range.clone().step_by(CHUNK).collect();
         // Each chunk keeps its own first or newest `cap`; chunks stay in entry (name) order.
@@ -417,7 +439,7 @@ impl Store {
                 let mut found = Vec::new();
                 let mut total = 0u64;
                 let mut consider = |id: u32| {
-                    if matches(id) {
+                    if base_matches(id) {
                         total += 1;
                         if order == Order::RecentFirst || found.len() < cap {
                             found.push(id);
@@ -492,6 +514,66 @@ mod tests {
     fn paths(query: Query, order: Order) -> (Vec<String>, u64) {
         let r = sample().search(&query, 100, order).unwrap();
         (r.hits.into_iter().map(|h| h.path).collect(), r.total)
+    }
+
+    #[test]
+    fn simple_scans_still_check_removals_visibility_and_deltas() {
+        let mut store = sample();
+        let query = Query {
+            kind: Kind::Any,
+            terms: vec![Term::name("readme")],
+            size: None,
+        };
+        let (both, total) = store.search_ids(&query, 10, Order::Name).unwrap();
+        assert_eq!(total, 2);
+        let hidden = store.entry(both[0]).parent;
+        let shown = |folder| folder != hidden;
+        let visible = store
+            .search_ids_where(&query, 1, Order::Name, &shown)
+            .unwrap();
+        assert_eq!(visible, (vec![both[1]], 1));
+
+        // Move the visible row to the delta. The removed base row must no longer count.
+        let moved = store.entry(both[1]);
+        store.base.remove(both[1] as usize);
+        let id = store.len() as u32;
+        store.delta.push(moved);
+        store.delta_order.push(id);
+        for order in [Order::Name, Order::RecentFirst] {
+            assert_eq!(
+                store.search_ids_where(&query, 1, order, &shown).unwrap(),
+                (vec![id], 1)
+            );
+        }
+        let other = Query {
+            terms: vec![Term::name("missing")],
+            ..query
+        };
+        assert_eq!(store.search_ids(&other, 10, Order::Name).unwrap().1, 0);
+    }
+
+    #[test]
+    fn size_excludes_folders_even_when_the_range_includes_zero() {
+        let store = sample();
+        let mut query = Query {
+            kind: Kind::Folders,
+            terms: vec![],
+            size: Some(SizeRange {
+                min: 0,
+                max: u64::MAX,
+            }),
+        };
+        assert_eq!(store.search_ids(&query, 10, Order::Name).unwrap().1, 0);
+        query.kind = Kind::Any;
+        let (all, total) = store.search_ids(&query, store.len(), Order::Name).unwrap();
+        assert!(total > 0 && all.iter().all(|&id| !store.entry(id).is_directory()));
+        assert_eq!(
+            store
+                .search_ids_where(&query, 1, Order::Name, &|_| false)
+                .unwrap()
+                .1,
+            0
+        );
     }
 
     #[test]
