@@ -34,12 +34,18 @@ To remove an app, run its script with `-Uninstall`. Flip has a separate script, 
 Scout, run `install-index.ps1 -Uninstall` first, since the service runs from Scout's folder. Add `-Purge` to delete the
 index too.
 
-Stash, Scout, Glimpse, and Peep go in `C:\Program Files`. Each one is installed as two copies of the same program. The
-second copy is signed with a certificate the script creates on your PC, which lets it work over windows that run as
-administrator while the app itself has normal rights. The certificate's private key is deleted right after signing.
+Stash, Scout, Glimpse, and Peep go in `C:\Program Files`, for everyone who uses the PC. Flip and Banners go in
+`%LOCALAPPDATA%\Programs`, for your account only. You don't need Developer Mode.
 
-Flip and Banners go in `%LOCALAPPDATA%\Programs`, for your account only. They each have a small MSIX package that gives
-them an identity in Windows, signed the same way. You don't need Developer Mode.
+### Certificates
+
+Setup and the install scripts create a certificate on your PC for each app, tell Windows to trust it, and sign the app
+with it. The certificate's private key is deleted right after that.
+
+- Stash, Scout, Glimpse, and Peep need it to work over windows that run as administrator. Each is installed as two
+  copies of the same program, and only the second one is signed, so the app itself has normal rights.
+- Flip needs it to show up in Explorer's menu, and Banners to read notifications. It signs a small MSIX package that
+  gives them an identity in Windows.
 
 You can also run an app straight from `target\release` after `cargo build --release`, but it won't see keys pressed over
 windows that run as administrator. Flip has to be installed to show up in Explorer's menu.
@@ -56,9 +62,10 @@ pwsh -NoProfile -File installer/build.ps1
 
 Setup unpacks to `C:\Program Files\windowsill` and runs the same install scripts as above for each app you pick. Its log
 is `setup.log` in that folder. If Banners or Flip is picked by someone whose account isn't an administrator, Setup skips
-those two and says so.
+those two and says so. Running Setup again with an app unchecked doesn't remove that app.
 
-Uninstalling runs each app's uninstall script and restores Windows' notification settings for the apps Banners was
+Uninstalling removes all the windowsill apps, including any you installed from source, but Banners and Flip only for the
+account that does it. If another administrator has them too, quit Banners in that account first. It runs each app's uninstall script and restores Windows' notification settings for the apps Banners was
 handling. Its log is `%TEMP%\windowsill-uninstall.log`.
 
 Both work silently with Inno Setup's usual switches, such as `/VERYSILENT`. Setup exits with 9 if an app didn't install,
