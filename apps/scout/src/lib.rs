@@ -5,6 +5,7 @@ pub mod content;
 pub mod everything;
 pub mod history;
 pub mod index;
+pub mod media;
 pub mod names;
 pub mod ranking;
 pub mod recent;
@@ -149,6 +150,18 @@ impl Engine {
         folder: Option<&std::path::Path>,
         superseded: &dyn Fn() -> bool,
     ) -> Result<SearchResults> {
+        self.query_with_media(text, limit, folder, superseded, &media::Catalog::default())
+    }
+
+    /// Use an immutable user-mode snapshot. A keystroke never waits on a drive.
+    pub fn query_with_media(
+        &self,
+        text: &str,
+        limit: usize,
+        folder: Option<&std::path::Path>,
+        superseded: &dyn Fn() -> bool,
+        catalog: &media::Catalog,
+    ) -> Result<SearchResults> {
         if let Some(folder) = folder
             && text.trim().is_empty()
         {
@@ -186,7 +199,7 @@ impl Engine {
             everything::Order::Name
         };
         let clock = search::Clock::local();
-        let (files, truncated, index_note) = if search.since.is_some() {
+        let (mut files, mut truncated, index_note) = if search.since.is_some() {
             // A date word reads past the first pool: today's files can fill it (`recent`).
             let gathered = recent::gather(
                 &search,
@@ -208,6 +221,11 @@ impl Engine {
             files.retain(|file| search.keeps(&file.path, file.modified, &clock));
             (files, truncated, global.note)
         };
+        if !catalog.is_empty() {
+            ensure!(!superseded(), "a newer search replaced this one");
+            truncated |=
+                catalog.include(&mut files, &search, &clock, order, self.pool_size as usize);
+        }
         let retrieved = Instant::now();
         let retrieval_ms = start.elapsed().as_secs_f64() * 1000.0;
         let candidates = files.len();

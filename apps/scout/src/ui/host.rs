@@ -16,6 +16,7 @@ pub(super) enum Event {
     Reveal(u64),
     Quit,
     Tick,
+    DrivesChanged,
     Character(char),
     Space(bool),
     Key(u16, bool, bool),
@@ -51,6 +52,7 @@ impl Event {
             Event::Reveal(_) => "Reveal",
             Event::Quit => "Quit",
             Event::Tick => "Tick",
+            Event::DrivesChanged => "DrivesChanged",
             Event::Character(_) => "Character",
             Event::Space(_) => "Space",
             Event::Key(..) => "Key",
@@ -285,6 +287,10 @@ pub(super) unsafe extern "system" fn procedure(
         WM_REVEAL => state.push(Event::Reveal(wp.0 as u64)),
         WM_CLOSE => state.push(Event::Quit),
         WM_READY => state.push(Event::Tick),
+        WM_DEVICECHANGE if matches!(wp.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+            state.push(Event::DrivesChanged);
+            return LRESULT(1);
+        }
         WM_DRAIN => {}
         WM_PREVIEW_REVEAL => state.push(Event::PreviewReveal(wp.0 as u64)),
         WM_TIMER => {

@@ -103,6 +103,9 @@ enum Command {
         text: String,
         #[arg(short = 'n', default_value_t = DEFAULT_QUERY_LIMIT)]
         limit: usize,
+        /// Also enumerate attached removable media as the current user (one-shot).
+        #[arg(long, conflicts_with = "baseline")]
+        removable: bool,
         #[arg(long, conflicts_with_all = ["plain", "baseline"])]
         explain: bool,
         /// Print only absolute paths, one per line (diagnostics on stderr).
@@ -349,8 +352,9 @@ fn run() -> Result<()> {
     }
     // The CLI searches through the index settings.json names, as the popup does.
     #[cfg(windows)]
+    let settings = config::load();
+    #[cfg(windows)]
     {
-        let settings = config::load();
         if let Some(folders) = &settings.preferred_folders {
             engine.ranker.set_preferred(folders);
         }
@@ -376,6 +380,7 @@ fn run() -> Result<()> {
             limit,
             explain,
             plain: _,
+            removable,
             baseline,
             pool,
         } => {
@@ -400,7 +405,23 @@ fn run() -> Result<()> {
                     );
                 }
             } else {
-                let result = engine.query(&text, limit)?;
+                let mut catalog = scout::media::Catalog::default();
+                if removable && !text.trim().is_empty() && limit > 0 {
+                    #[cfg(windows)]
+                    {
+                        ensure!(
+                            settings.index == scout::index::Backend::Native,
+                            "--removable requires the native index"
+                        );
+                        catalog = scout::media::Catalog::scan(None, || false);
+                        if catalog.partial() {
+                            eprintln!("scout: removable drive results may be incomplete");
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    anyhow::bail!("--removable requires Windows");
+                }
+                let result = engine.query_with_media(&text, limit, None, &|| false, &catalog)?;
                 for warning in &result.warnings {
                     eprintln!("scout: {warning}");
                 }

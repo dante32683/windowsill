@@ -26,6 +26,7 @@ last settings that worked.
 | --- | --- | --- |
 | `hotkey` | `"Win+F"` | Opens the popup |
 | `index` | `"native"` | `"native"` uses Scout's own index, and `"everything"` uses Everything 1.5 |
+| `searchRemovable` | `false` | Include [removable drives](../apps/scout/README.md#removable-drives) in native popup name searches while the popup is open |
 | `keepSearchSeconds` | `90` | How long Scout remembers your search after you close it without opening a file. `0` always starts empty, and `-1` keeps it until you clear it |
 | `preferredFolders` | Documents, dev, Downloads, Desktop, and Pictures | Folders whose files are listed a little higher. Use full paths, or paths inside your user folder |
 | `defenderExclusionForSearch` | `false` | See below |
