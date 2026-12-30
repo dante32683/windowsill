@@ -30,13 +30,13 @@ impl Removable {
         self.catalog.lock().unwrap().partial()
     }
 
-    pub(super) fn clear(&self) -> bool {
+    pub(super) fn clear(&self) -> Arc<Catalog> {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
         state.wanted = false;
         state.folder = None;
         state.ready = None;
-        !std::mem::take(&mut *self.catalog.lock().unwrap()).is_empty()
+        std::mem::take(&mut *self.catalog.lock().unwrap())
     }
 
     pub(super) fn start(&self, wake: host::UiWake, folder: Option<&Path>) {
@@ -135,7 +135,7 @@ impl Popup {
         if !self.removable.enabled {
             return;
         }
-        let had_media = self.removable.clear();
+        let had_media = !self.removable.clear().is_empty();
         if self.browse.path.is_some() && self.field.query().trim().is_empty() {
             self.rows.clear();
             self.submit();

@@ -139,7 +139,10 @@ fn names_are_read_only_for_the_current_scan_and_skip_hidden_entries() {
 #[test]
 fn replacing_the_first_volume_while_scanning_the_last_excludes_only_the_old_rows() {
     let mut catalog = fixture();
+    assert!(catalog.contains_drive(r"e:\Lab\x"));
+    assert!(!catalog.contains_drive(r"C:\Users\Example"));
     catalog.discard(b'E');
+    assert!(!catalog.contains_drive(r"E:\Lab\x"));
     assert_eq!(catalog.entries.len(), 3);
     assert!(
         catalog

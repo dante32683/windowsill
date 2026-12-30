@@ -134,6 +134,16 @@ impl Catalog {
         self.entries.is_empty() && !self.partial
     }
 
+    /// Used once on close so the resident does not remember a selection on a removed disk.
+    pub fn contains_drive(&self, path: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.path.get(..2).is_some_and(|drive| {
+                path.get(..2)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(drive))
+            })
+        })
+    }
+
     pub fn partial(&self) -> bool {
         self.partial
     }
