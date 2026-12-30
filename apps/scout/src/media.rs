@@ -17,6 +17,19 @@ const BUDGET: usize = 8 * 1024 * 1024;
 /// Win32 hidden, system, reparse point and offline. Don't follow links or cloud placeholders.
 const OMIT: u32 = 0x2 | 0x4 | 0x400 | 0x1000;
 
+/// Use the native index's ordinary-term rules. Wildcards still go through Search::keeps,
+/// and extension chips compare the original suffix, so an accent cannot change file type.
+fn fold(text: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.nfd()
+        .filter(|&c| !is_combining_mark(c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 #[derive(Debug)]
 struct Entry {
     path: Box<str>,
@@ -47,9 +60,11 @@ impl Entry {
             Some(Kind::Folders) if !self.directory() => return false,
             Some(Kind::Extensions(exts))
                 if self.directory()
-                    || !name
+                    || !Self::name(&self.path)
                         .rsplit_once('.')
-                        .is_some_and(|(_, ext)| exts.contains(&ext)) =>
+                        .is_some_and(|(_, ext)| {
+                            exts.iter().any(|e| e.eq_ignore_ascii_case(ext))
+                        }) =>
             {
                 return false;
             }
@@ -190,7 +205,7 @@ impl Catalog {
                     }
                     let name = names::from_os(Path::new(&item.file_name()));
                     let path = format!("{prefix}{relative}{name}");
-                    let folded = path.to_lowercase();
+                    let folded = fold(&path);
                     // Charge for spare Vec capacity and two string allocation headers as well.
                     let cost =
                         2 * size_of::<Entry>() + 4 * size_of::<usize>() + path.len() + folded.len();
@@ -235,7 +250,7 @@ impl Catalog {
         let terms: Vec<_> = search
             .terms
             .iter()
-            .map(|t| (t.role, t.text.to_lowercase()))
+            .map(|t| (t.role, fold(&t.text)))
             .collect();
         let mut hits: Vec<_> = self
             .entries

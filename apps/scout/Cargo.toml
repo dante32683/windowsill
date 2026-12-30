@@ -11,6 +11,8 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The same accent folding as the native index for removable filename searches.
+unicode-normalization = "0.1"
 scout-index-protocol = { path = "index/protocol" }
 fs2 = "0.4"
 # Content search (src/content): ripgrep's line searcher and its regex matcher, without its folder walker.

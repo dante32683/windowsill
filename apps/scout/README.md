@@ -28,6 +28,7 @@ background scan finishes. `report` finds names on all of them. Use `E:\ report` 
 
 Scout reads directory entries with your permissions. It skips hidden, system, offline and reparse entries, network
 shares and optical discs. It reads no file contents for the scan. Name, folder, type, date and size filters work.
+Ordinary terms ignore case and accents. For example, `cafe` finds `Café.pdf`.
 Content search and `scout files` still use the service. The temporary list has an 8 MiB budget, so large drives can
 give incomplete results. Close and reopen the popup to pick up file changes. Connecting or removing a drive
 refreshes the list. Closing the popup discards it. Files you choose still go into normal pick history.

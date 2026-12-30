@@ -5,7 +5,7 @@ use std::{cell::Cell, fs};
 fn row(path: &str, size: u64, time: u64, directory: bool) -> Entry {
     Entry {
         path: path.into(),
-        folded: path.to_lowercase().into(),
+        folded: fold(path).into(),
         size,
         modified: Some(time),
         attributes: if directory { DIRECTORY_ATTRIBUTE } else { 0 },
@@ -53,6 +53,18 @@ fn ordinary_searches_combine_volumes_and_use_the_popup_language() {
     assert_eq!(find("size:empty"), ["report.rs"]);
     assert_eq!(find("code G:/Lab/"), ["report.rs"]);
     assert!(find("folder code").is_empty());
+}
+
+#[test]
+fn ordinary_terms_ignore_accents_like_the_native_index() {
+    let disguised = row(r"E:\Lab\file.pḋf", 1, 2, false);
+    assert!(!disguised.matches(&parse_search("pdf"), &[], &Clock::local()));
+    assert_eq!(find("cafe"), ["Café 01.PDF", "Café 02.pdf"]);
+    assert_eq!(find("cafe\u{301} -old"), ["Café 01.PDF"]);
+    assert!(find("pdf -cafe").is_empty());
+    assert_eq!(find("café -oĺd"), ["Café 01.PDF"]);
+    assert_eq!(find("láB report"), ["report.rs"]);
+    assert_eq!(find("code G:/Láb/"), ["report.rs"]);
 }
 
 #[test]
