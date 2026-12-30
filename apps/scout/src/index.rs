@@ -339,7 +339,13 @@ pub use native::{Native, Switch, failure};
 #[cfg(windows)]
 mod native {
     use super::*;
-    use protocol::{BUILDING_MESSAGE, Client, ClientError, ErrorCode, PIPE_NAME, QUERY_DEADLINE};
+    #[cfg(test)]
+    mod dispatch;
+    #[cfg(test)]
+    use dispatch::Client;
+    #[cfg(not(test))]
+    use protocol::Client;
+    use protocol::{BUILDING_MESSAGE, ClientError, ErrorCode, PIPE_NAME, QUERY_DEADLINE};
     use std::sync::{
         Mutex,
         atomic::{AtomicU8, Ordering},
