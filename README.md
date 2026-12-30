@@ -50,9 +50,10 @@ settings and history**.
 
 If you find another one, please open an [issue](https://github.com/dante32683/windowsill/issues).
 
-## Build
+## Build and contribute
 
-See [docs/install.md](docs/install.md). AI agents, mostly Claude, wrote the code.
+[docs/install.md](docs/install.md) covers building from source, and [CONTRIBUTING.md](CONTRIBUTING.md) how to send a
+pull request. AI agents, mostly Claude, wrote the code.
 
 ## License
 

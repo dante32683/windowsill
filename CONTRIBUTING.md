@@ -1,7 +1,23 @@
 # Contributing
 
 Bug reports are welcome on the [Issues page](https://github.com/dante32683/windowsill/issues). For a larger change, open
-an issue before you start on it.
+an issue before you start on it. I may have notes on it already, or be working on it.
+
+## Sending a pull request
+
+1. Fork the repository on GitHub, clone your fork, and make a branch for your change.
+2. Make the change. Keep it to one feature or fix, and leave out unrelated cleanup and reformatting.
+3. Add tests for the parts that can be tested, and update the app's README or [docs/settings.md](docs/settings.md) if
+   what they say has changed.
+4. Run [the checks](#checking-a-change) for each crate you changed, then [install your build](docs/install.md) and try
+   it.
+5. Push the branch to your fork and open a pull request into `main` here. Say what changed and why, and what you
+   tested it on (for Scout, include the kinds of drives). Add a screenshot if it looks different.
+
+It's fine to open a draft early if you want an opinion before you finish. Using AI is fine too, since most of this code
+was written that way. Have it read this file first, and read and test what it wrote before you send it.
+
+I'll review it and merge it on GitHub, so the commits stay under your name. It reaches everyone else in the next release.
 
 ## Where things are
 
@@ -38,11 +54,11 @@ pwsh -NoProfile -File scripts/check.ps1                 # everything (this uses 
 Tests named `desktop_*` open real windows, so you have to be signed in for them. `-NoDesktop` skips them. The `smoke.ps1`
 scripts use the real mouse and keyboard, so don't touch the PC while one is running.
 
-If your change is visible, try it on screen too and say in the pull request what you checked.
-
 ## Code rules
 
 - Each app has to install and work without the others. Put shared code in a crate, and don't start one app from another.
+- Scout's index service runs as SYSTEM, so it can see everyone's files. Search results can only include files the person
+  searching is allowed to see.
 - `sill` can't depend on an app, a codec, or an SDK.
 - The `windows` crates have one version, set in the root `Cargo.toml`. Members use `workspace = true`.
 - Release builds keep `panic = "unwind"`, because Flip's Explorer extension catches panics.
