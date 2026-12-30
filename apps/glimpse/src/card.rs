@@ -30,8 +30,9 @@ use windows::{
             },
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING,
-                DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
             },
             Dwm::DWMWCP_ROUND,
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -76,6 +77,10 @@ const GLYPH_FAILED: &str = "\u{E711}";
 const GLYPH_PLAY: &str = "\u{E768}";
 /// Width of a recording's duration badge, in DIPs.
 const BADGE_W: f64 = 68.0;
+/// The badge's play glyph, the space after it, and its digits, in DIPs.
+const BADGE_GLYPH: f32 = 11.0;
+const BADGE_GAP: f32 = 5.0;
+const BADGE_TEXT: f32 = 12.0;
 /// Height of the failure strip along the bottom of the thumbnail, in DIPs.
 const FAILURE_STRIP: f64 = 38.0;
 /// Glyph size on the overlay buttons and text size on the failure strip, in DIPs.
@@ -165,15 +170,6 @@ fn create_window() -> Result<PendingPopup> {
         unsafe { SetWindowDisplayAffinity(pending.0, WDA_EXCLUDEFROMCAPTURE)? };
     }
     Ok(pending)
-}
-
-/// Windows' "Animation effects" setting. Defaults to on if the query fails.
-pub(crate) fn animations_enabled() -> bool {
-    let mut on = windows::core::BOOL(1);
-    let read = unsafe {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&raw mut on as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
-    };
-    read.is_err() || on.as_bool()
 }
 
 /// How far the card starts from its resting place: it settles in place when animations are off.
@@ -289,6 +285,22 @@ struct FailureLayer {
     shown: Option<SpriteVisual>,
 }
 
+/// The failure line's font at `scale`.
+fn failure_format(factory: &IDWriteFactory, scale: f64) -> Result<IDWriteTextFormat> {
+    // SAFETY: a plain DirectWrite call with static strings.
+    unsafe {
+        factory.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            (FAILURE_TEXT * scale) as f32,
+            w!("en-us"),
+        )
+    }
+}
+
 impl FailureLayer {
     fn paint(&mut self, root: &ContainerVisual, line: &str) -> Result<()> {
         let (compositor, area_w, area_h, scale) = (&self.compositor, self.area_w, self.area_h, self.scale);
@@ -299,15 +311,7 @@ impl FailureLayer {
             let band = D2D_RECT_F { left: 0.0, top: (area_h - strip) as f32, right: area_w as f32, bottom: area_h as f32 };
             dc.FillRectangle(&band, &shade);
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let format = factory.CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                (FAILURE_TEXT * scale) as f32,
-                w!("en-us"),
-            )?;
+            let format = failure_format(&factory, scale)?;
             format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             // The strip holds one line; anything longer ends in an ellipsis instead of spilling out of the band.
@@ -495,7 +499,6 @@ impl Card {
         rim.SetOpacity(rim_rest as f32)?;
 
         if let Some(length) = length {
-            let label = format!("{GLYPH_PLAY}  {}", clock(length));
             let (bw, bh) = ((BADGE_W * scale).round(), (BUTTON * scale).round());
             let badge_brush = painted_brush(&compositor, &device, bw, bh, |dc| unsafe {
                 let shade = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.62 }, None)?;
@@ -504,20 +507,34 @@ impl Card {
                 let radius = CONTROL_RADIUS * scale as f32;
                 dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: whole, radiusX: radius, radiusY: radius }, &shade);
                 let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-                // The play glyph uses the system icon fallback; the digits use Segoe UI Variable Text.
-                let format = factory.CreateTextFormat(
-                    w!("Segoe UI Variable Text"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    12.0 * scale as f32,
-                    w!("en-us"),
-                )?;
-                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                let text: Vec<u16> = label.encode_utf16().collect();
-                dc.DrawText(&text, &format, &whole, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                let format = |font: &str, size: f32| -> Result<IDWriteTextFormat> {
+                    let format = factory.CreateTextFormat(
+                        &HSTRING::from(font),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size * scale as f32,
+                        w!("en-us"),
+                    )?;
+                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    Ok(format)
+                };
+                let text = |text: &str, format: &IDWriteTextFormat| {
+                    let text: Vec<u16> = text.encode_utf16().collect();
+                    factory.CreateTextLayout(&text, format, bw as f32, bh as f32)
+                };
+                // Two layouts, since the text font has no play glyph: in one string it drew as an empty box.
+                let play = text(GLYPH_PLAY, &format(ICON_FONT, BADGE_GLYPH)?)?;
+                let digits = text(&clock(length), &format("Segoe UI Variable Text", BADGE_TEXT)?)?;
+                let mut measured = DWRITE_TEXT_METRICS::default();
+                digits.GetMetrics(&mut measured)?;
+                let digits_x = (BADGE_GLYPH + BADGE_GAP) * scale as f32;
+                let left = ((bw as f32 - digits_x - measured.width) / 2.0).round();
+                for (layout, x) in [(&play, left), (&digits, left + digits_x)] {
+                    dc.DrawTextLayout(Vector2 { X: x, Y: 0.0 }, layout, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
                 Ok(())
             })?;
             let badge = sprite(&compositor, &root, &badge_brush, bw, bh)?;
@@ -555,7 +572,7 @@ impl Card {
             }
         }
         let slide = (spring::ENTRY_SLIDE_DIP * scale).round();
-        let animate = animations_enabled();
+        let animate = sill::motion::animations_enabled();
         let mut x = Spring::new(spring::FRAME, entry_offset(slide, animate));
         x.target = 0.0;
         Ok(Card {
@@ -918,6 +935,28 @@ mod tests {
         assert_eq!(entry_offset(24.0, false), 0.0);
         let x = Spring::new(spring::FRAME, entry_offset(24.0, false));
         assert!(x.is_settled());
+    }
+
+    #[test]
+    fn the_new_failure_lines_fit_a_full_width_card_whole() {
+        let room = (THUMB_MAX_W - 2.0 * FAILURE_MARGIN) as f32;
+        for line in [
+            "Couldn't record the microphone for a moment",
+            "Couldn't record system audio for a moment",
+            crate::record::MISSING_AUDIO,
+            "Couldn't open this recording: File missing",
+        ] {
+            let text: Vec<u16> = line.encode_utf16().collect();
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            // SAFETY: DirectWrite calls on objects this block owns; `metrics` outlives the call that fills it.
+            unsafe {
+                let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+                let layout =
+                    factory.CreateTextLayout(&text, &failure_format(&factory, 1.0).unwrap(), f32::MAX, f32::MAX).unwrap();
+                layout.GetMetrics(&mut metrics).unwrap();
+            }
+            assert!(metrics.width > 0.0 && metrics.width <= room, "{line}: {} of {room} DIPs", metrics.width);
+        }
     }
 
     #[test]

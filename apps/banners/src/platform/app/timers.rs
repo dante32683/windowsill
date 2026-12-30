@@ -104,7 +104,7 @@ impl App {
             self.engine.tick(now);
         }
         self.sync(false, false)?;
-        self.activate_pending(now, false);
+        self.activate_pending(now, false)?;
         self.host.end_copy_results(now);
         self.update_status(now);
         self.idle_memory(now, true);

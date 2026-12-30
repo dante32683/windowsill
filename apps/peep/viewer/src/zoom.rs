@@ -6,10 +6,7 @@
 
 use crate::style;
 use sill::motion::{FrameClock, Spring};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXDRAG, SM_CYDRAG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
 
 /// The offset of a zoomed view's center, after the zoom goes from `from` to `to` around `anchor`. `pan` and `anchor`
 /// are measured from the center of the area on one axis, in DIPs. The spot of the content under the anchor before
@@ -32,16 +29,6 @@ pub(crate) fn zoomed(zoom: f32, notches: f32, min: f32, max: f32) -> f32 {
         return zoom;
     }
     (zoom * style::ZOOM_STEP.powf(notches)).clamp(min, max)
-}
-
-/// Windows' "Animation effects" setting. Defaults to on if the query fails.
-pub(crate) fn animations_enabled() -> bool {
-    let mut on = windows::core::BOOL(1);
-    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL through the pointer, which outlives the call.
-    let read = unsafe {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&raw mut on as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
-    };
-    read.is_err() || on.as_bool()
 }
 
 fn ln(zoom: f32) -> f64 {
@@ -78,7 +65,7 @@ impl Zoom {
 
     /// Eases toward `target` (a positive zoom), or jumps there when Windows' animations are off.
     pub fn aim(&mut self, target: f32) {
-        if animations_enabled() {
+        if sill::motion::animations_enabled() {
             self.spring.target = ln(target);
         } else {
             self.snap(target);

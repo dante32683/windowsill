@@ -31,6 +31,8 @@ public static class K {
   while ((h = FindWindowExW(IntPtr.Zero, h, c, null)) != IntPtr.Zero) all.Add(h); return all.ToArray(); }
 }
 '@
+. (Join-Path $PSScriptRoot '..\..\..\scripts\notepad-tab.ps1')
+$notepadKept = Save-NotepadSession
 function Panel { [K]::FindWindowW('StashPanel', [NullString]::Value) }
 function Wait-Until([scriptblock]$test, [int]$ms) {
   $end = (Get-Date).AddMilliseconds($ms)
@@ -109,7 +111,9 @@ function Open-Notepad {
     $null -ne $script:found -and $script:found -ne [IntPtr]::Zero
   } 25000
   if (-not $opened) { throw 'notepad never opened' }
-  $script:found
+  $h = $script:found
+  try { Focus-Window $h; New-OwnNotepadTab $h } catch { [K]::PostMessageW($h, [K]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; throw }
+  $h
 }
 
 function Test-Notepad($marker) {
@@ -119,9 +123,8 @@ function Test-Notepad($marker) {
     Paste-With-Stash $hwnd; Screenshot
     (Edit-Text $hwnd).Trim() -eq $marker
   } finally {
-    # Empty the tab first so Notepad's session restore doesn't bring the marker back, then close the window.
-    try { Focus-Window $hwnd; [K]::Chord(0x11, 0x41); [K]::Tap(0x2E); Start-Sleep -Milliseconds 200 } catch { }
-    [K]::PostMessageW($hwnd, [K]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    try { Focus-Window $hwnd } catch { }
+    Close-OwnNotepadTab $hwnd
   }
 }
 
@@ -258,7 +261,8 @@ function Remove-SmokeEntry([string]$marker) {
     Wait-Until { -not [K]::IsWindowVisible((Panel)) } 2000 | Out-Null
     if ($gone) { '  removed its history entry' } else { '  history entry not removed (or another entry changed): check the history' }
   } finally {
-    [K]::PostMessageW($blank, [K]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    try { Focus-Window $blank } catch { }
+    Close-OwnNotepadTab $blank
   }
 }
 
@@ -277,4 +281,5 @@ foreach ($name in $apps) {
   if ($passed) { try { Remove-SmokeEntry $marker } catch { "  history cleanup failed: $($_.Exception.Message)" } }
   else { "  history entry for '$marker' left in place (the run failed)" }
 }
+try { Restore-NotepadSession $notepadKept } catch { "  FAIL: $($_.Exception.Message)"; $failed = $true }
 if ($failed) { exit 1 }

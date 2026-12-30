@@ -24,6 +24,7 @@ use crate::{
     pdf_sizes::{Aspects, Measurer, aspect_of, next_generation},
     scrollbar::Scrollbar,
     shared_file, style,
+    travel::Travel,
     zoom::{Panner, Zoom, zoomed},
 };
 use std::{
@@ -73,12 +74,6 @@ const LOAD_WAIT: Duration = Duration::from_millis(250);
 // Existing counter measuring box, large enough for the SMALL_SIZE page label before pill padding.
 const COUNTER_MEASURE_W: f32 = 200.0;
 const COUNTER_MEASURE_H: f32 = 40.0;
-// Existing scroll velocity filter: sample between one nominal 60 Hz frame and one second,
-// and retain 40% of the previous velocity during a continuous gesture.
-const SCROLL_MIN_SAMPLE_S: f32 = 1.0 / 60.0;
-const SCROLL_MAX_SAMPLE_S: f32 = 1.0;
-const SCROLL_NEW_WEIGHT: f32 = 0.6;
-const SCROLL_GESTURE_PAUSE_S: f32 = 0.3;
 // Existing half-DIP tolerance treats the end of the scrollbar as the final page.
 const END_TOLERANCE_DIP: f32 = 0.5;
 /// A page top within a DIP of the scroll counts as already there for Ctrl+PgDn and Ctrl+PgUp.
@@ -151,8 +146,7 @@ pub struct Pdf {
     /// Counts changes to what the pages look like apart from scrolling (`Slide::revision`).
     page_revision: u64,
     /// Scroll speed in pages per second (negative is up), estimated from recent scroll steps.
-    speed: f32,
-    scrolled_at: Instant,
+    travel: Travel,
     bar: Scrollbar,
     pages: HashMap<usize, Cached>,
     zoom: Zoom,
@@ -540,8 +534,7 @@ impl Pdf {
             scroll: 0.0,
             glide: crate::wheel::Glide::default(),
             page_revision: 0,
-            speed: 0.0,
-            scrolled_at: Instant::now(),
+            travel: Travel::new(),
             bar: Scrollbar::default(),
             pages: HashMap::new(),
             zoom: Zoom::new(),
@@ -722,8 +715,9 @@ impl Pdf {
 
     /// The pages the view is heading toward: as many as it covers in `LOOKAHEAD_S` at its current speed.
     fn ahead(&self, visible: &Range<usize>) -> Range<usize> {
-        let n = ((self.speed.abs() * style::LOOKAHEAD_S).ceil() as usize).clamp(style::PDF_AHEAD_MIN, style::PDF_AHEAD_MAX);
-        if self.speed < 0.0 {
+        let n =
+            ((self.travel.speed().abs() * style::LOOKAHEAD_S).ceil() as usize).clamp(style::PDF_AHEAD_MIN, style::PDF_AHEAD_MAX);
+        if self.travel.up() {
             visible.start.saturating_sub(n)..visible.start
         } else {
             visible.end.min(self.aspects.len())..(visible.end + n).min(self.aspects.len())
@@ -734,7 +728,7 @@ impl Pdf {
     fn next_ahead(&self, ahead: &Range<usize>, w: u32, budget: u64) -> Option<usize> {
         let used = self.cache_used();
         let mut nearest: Vec<usize> = ahead.clone().collect();
-        if self.speed < 0.0 {
+        if self.travel.up() {
             nearest.reverse();
         }
         nearest.into_iter().filter(|i| self.aspects.is_measured(*i)).find(|i| {
@@ -802,17 +796,7 @@ impl Pdf {
         if (y - self.scroll).abs() <= f32::EPSILON {
             return false;
         }
-        // The same speed estimate as every scrolling list: a held key or a flicked wheel reads as fast,
-        // a single step after a pause as slow.
-        let dt = self.scrolled_at.elapsed().as_secs_f32();
-        self.scrolled_at = Instant::now();
-        let step =
-            (y - self.scroll) / (lay.total / self.aspects.len() as f32) / dt.clamp(SCROLL_MIN_SAMPLE_S, SCROLL_MAX_SAMPLE_S);
-        self.speed = if dt < SCROLL_GESTURE_PAUSE_S && step.signum() == self.speed.signum() {
-            SCROLL_NEW_WEIGHT * step + (1.0 - SCROLL_NEW_WEIGHT) * self.speed
-        } else {
-            step
-        };
+        self.travel.step((y - self.scroll) / (lay.total / self.aspects.len() as f32));
         self.scroll = y;
         self.bar.poke();
         true

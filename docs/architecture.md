@@ -37,7 +37,7 @@ The crates in the workspace and what each one is for.
   - `log`: every app's stamped, rotating log.
   - `recycle`: quiet restart once idle after GPU use.
   - `shortcuts`: the shortcut card.
-  - `single`: which window is the running copy (the host window's process image, not a mutex name).
+  - `single`: which window is the running copy (the host window's process image, not a mutex name), and the claim a copy holds.
   - `startup`: the Run value.
   - `supervise`: crash and recycle restart for the resident apps.
   - `uiaccess`: front-to-resident hand-off.

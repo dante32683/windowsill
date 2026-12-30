@@ -25,8 +25,8 @@ use sill::single::Claim;
 use std::time::Duration;
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM},
-        System::{Ole::OleInitialize, Threading::CreateMutexW},
+        Foundation::{HWND, LPARAM, WPARAM},
+        System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, WM_CLOSE},
@@ -86,8 +86,18 @@ pub(crate) fn editor_exe() -> std::io::Result<std::path::PathBuf> {
     sill::uiaccess::front_exe()
 }
 
-/// What a start does when a copy is already running: pass on a pick or `quit`; a plain start does nothing.
-fn signal_for(host: HWND, pid: u32, start: Option<app::Pick>, command: &str) {
+/// Whether another copy has this start covered: a running one gets the pick or `quit` (a plain start asks nothing).
+/// One still starting, with no window to ask, exits 1 for a command, like any other that couldn't be delivered.
+fn covered_by(claim: Claim, start: Option<app::Pick>, command: &str) -> bool {
+    let (host, pid) = match claim {
+        Claim::Become => return false,
+        Claim::Starting if start.is_some() || command == "quit" => {
+            eprintln!("Glimpse is still starting. Try again in a moment.");
+            std::process::exit(1);
+        }
+        Claim::Starting => return true,
+        Claim::Running(host, pid) => (host, pid),
+    };
     match start {
         Some(app::Pick::Shot) => signal_running_instance(host, pid, app::WM_CAPTURE, 0),
         Some(app::Pick::Record) => signal_running_instance(host, pid, app::WM_CAPTURE, app::RECORD),
@@ -95,6 +105,7 @@ fn signal_for(host: HWND, pid: u32, start: Option<app::Pick>, command: &str) {
         None if command == "quit" => signal_running_instance(host, pid, WM_CLOSE, 0),
         None => {}
     }
+    true
 }
 
 // A test clip; an hour is far past any smoke run.
@@ -165,12 +176,10 @@ fn main() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // The supervisor's child skips the probe and the mutex: its supervisor holds the mutex for its whole life,
         // so a start during a crash or recycle restart finds Glimpse running instead of starting a second copy.
-        let mut _single = None;
         if !sill::supervise::supervised() {
             // A running copy gets the command and this process ends. The probe comes before the hand-off so the
             // front copy never starts a resident just to signal one.
-            if let Claim::Running(host, pid) = Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log) {
-                signal_for(host, pid, start, &command);
+            if covered_by(Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log), start, &command) {
                 return Ok(());
             }
             // `quit` only signals a running copy.
@@ -181,12 +190,7 @@ fn main() -> Result<()> {
                 std::process::exit(code);
             }
             // Still the guard for two starts racing past the probe. Held here, before the supervisor starts.
-            _single = Some(CreateMutexW(None, false, SINGLE_INSTANCE)?);
-            // A name already taken is another start racing this one, or a squatter; `decide` tells which.
-            if GetLastError() == ERROR_ALREADY_EXISTS
-                && let Claim::Running(host, pid) = Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log)
-            {
-                signal_for(host, pid, start, &command);
+            if covered_by(Claim::take(SINGLE_INSTANCE, app::HOST_CLASS, app::log)?, start, &command) {
                 return Ok(());
             }
         }

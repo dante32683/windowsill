@@ -27,6 +27,8 @@ use windows::{
     core::HSTRING,
 };
 
+/// What a card says while its file is on its way (a network read, a slow SVG).
+pub(crate) const LOADING: &str = "Loading…";
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 // A bounded stack buffer keeps warming independent of the file's advertised size.
 const READ_CHUNK: usize = 64 * 1024;
@@ -197,7 +199,7 @@ impl Content for Waiting {
     fn draw(&mut self, gfx: &Gfx, dc: &ID2D1DeviceContext, size: Size) -> windows::core::Result<()> {
         let text = match self.wait {
             Wait::Download => "Downloading…",
-            Wait::Network => "Loading…",
+            Wait::Network => LOADING,
         };
         draw_note(gfx, dc, size, text)
     }

@@ -33,7 +33,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::E_FAIL,
+        Foundation::{E_FAIL, ERROR_FILE_NOT_FOUND},
         System::{
             Com::{
                 CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
@@ -84,6 +84,22 @@ impl Drop for LaunchSlot<'_> {
 /// `failed` runs immediately on the caller, through the same visible failure path.
 pub fn open(path: &Path, failed: impl FnOnce(Error) + Send + 'static) {
     in_background(path.to_string_lossy().into_owned(), String::new(), failed);
+}
+
+/// `open` for a caller that must know how it went (a card that stays up when nothing opened): `done` runs once, with
+/// the error when the file is gone or Explorer couldn't take it, on the launch thread or at once as `failed` in `open`.
+pub fn open_and_report(path: &Path, done: impl FnOnce(Result<()>) + Send + 'static) {
+    let path = path.to_path_buf();
+    run_and_report(
+        move || {
+            // Explorer answers for a missing file with a message of its own and reports no error.
+            if matches!(path.try_exists(), Ok(false)) {
+                return Err(Error::from(ERROR_FILE_NOT_FOUND.to_hresult()));
+            }
+            shell_execute("open", path.as_os_str(), OsStr::new(""))
+        },
+        done,
+    );
 }
 
 /// Windows' own "Open with" dialog for `path`, started by Explorer so the app picked there never inherits the
@@ -157,20 +173,30 @@ fn run_in_background(
     job: impl FnOnce() -> Result<()> + Send + 'static,
     failed: impl FnOnce(Error) + Send + 'static,
 ) {
+    run_and_report(job, |result| {
+        if let Err(error) = result {
+            failed(error);
+        }
+    });
+}
+
+/// Runs `job` on a launch thread with its own COM apartment, then `done` there with the result.
+fn run_and_report(
+    job: impl FnOnce() -> Result<()> + Send + 'static,
+    done: impl FnOnce(Result<()>) + Send + 'static,
+) {
     let Some(slot) = LaunchSlot::take(&LIVE_LAUNCH_WORKERS) else {
-        failed(Error::new(
+        done(Err(Error::new(
             E_FAIL,
             "Couldn't open this item: other opens are still waiting for Explorer",
-        ));
+        )));
         return;
     };
     std::thread::spawn(move || {
         let _slot = slot;
-        // SAFETY: this thread's own apartment, closed after the last COM call on it (`failed` may make one).
+        // SAFETY: this thread's own apartment, closed after the last COM call on it (`done` may make one).
         let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-        if let Err(error) = job() {
-            failed(error);
-        }
+        done(job());
         if initialized {
             unsafe { CoUninitialize() };
         }
@@ -265,6 +291,17 @@ mod tests {
         assert!(LaunchSlot::take(&live).is_some());
         drop(held);
         assert_eq!(live.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn opening_a_missing_file_reports_it_without_asking_explorer() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A name no file has, in a folder that isn't there either.
+        let gone = std::env::temp_dir().join("sill-no-such-folder\\gone.mp4");
+        open_and_report(&gone, move |result| tx.send(result).unwrap());
+        // The channel closes if `done` never runs, so this can't hang.
+        let error = rx.recv().unwrap().unwrap_err();
+        assert_eq!(error.code(), ERROR_FILE_NOT_FOUND.to_hresult());
     }
 
     #[test]

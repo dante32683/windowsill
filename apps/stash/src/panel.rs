@@ -280,15 +280,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// Windows' "Animation effects" setting. Defaults to on if the query fails.
-pub fn animations_enabled() -> bool {
-    let mut on = windows::core::BOOL(1);
-    let read = unsafe {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&raw mut on as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
-    };
-    read.is_err() || on.as_bool()
-}
-
 pub fn work_area_at(pt: POINT) -> (RECT, f32) {
     unsafe {
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -880,7 +871,7 @@ impl Panel {
         let (x, y) = crate::caret::place(anchor, (w, h), work, (CARET_PANEL_GAP * scale).round() as i32);
         // It unfolds away from the caret, like a menu.
         let below = y >= anchor.bottom;
-        self.animate = animations_enabled();
+        self.animate = sill::motion::animations_enabled();
         let slide = f64::from((spring::ENTRY_SLIDE_DIP as f32 * scale).round());
         self.slide_from = if below { -slide } else { slide };
         self.slide = Spring::new(spring::FRAME, if self.animate { self.slide_from } else { 0.0 });

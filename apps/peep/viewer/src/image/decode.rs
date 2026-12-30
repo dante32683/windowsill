@@ -11,7 +11,8 @@
 //! foreground under load, until the card takes it into use (`Pending::hurry`).
 
 use super::{
-    BGRA_BYTES_PER_PIXEL, apply_profile, color_profile, open_decoder, pick_frame, rotate_buffered, to_pbgra, turns_sideways,
+    BGRA_BYTES_PER_PIXEL, apply_profile, color_profile, open_decoder, pick_frame, properties, rotate_buffered, to_pbgra,
+    turns_sideways,
 };
 use crate::backing;
 use std::{
@@ -20,7 +21,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -28,7 +29,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HANDLE, LPARAM, WPARAM},
-        Graphics::Imaging::*,
+        Graphics::{
+            Direct2D::{Common::D2D_SIZE_U, ID2D1Bitmap1, ID2D1DeviceContext},
+            Imaging::*,
+        },
         System::{
             Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
             Threading::{
@@ -68,7 +72,7 @@ impl Drop for Slot {
 }
 
 /// What the card asks for: the picture at `path` decoded `width` pixels wide, upright through `orient`.
-pub(super) struct Request {
+pub(crate) struct Request {
     pub path: PathBuf,
     /// Upright size of the whole picture in pixels, after `orient`.
     pub upright: (u32, u32),
@@ -81,7 +85,7 @@ pub(super) struct Request {
 }
 
 /// Decoded premultiplied BGRA pixels, rows `size.0 * 4` bytes apart.
-pub(super) struct Pixels {
+pub(crate) struct Pixels {
     pub size: (u32, u32),
     pub data: Vec<u8>,
     pub backing: Option<bool>,
@@ -93,10 +97,17 @@ impl Pixels {
     pub fn stride(&self) -> u32 {
         self.size.0 * BGRA_BYTES_PER_PIXEL as u32
     }
+
+    /// The pixels as a bitmap of `dc`'s device.
+    pub fn bitmap(&self, dc: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
+        let size = D2D_SIZE_U { width: self.size.0, height: self.size.1 };
+        // SAFETY: `data` holds `size` rows `stride` bytes apart, premultiplied BGRA as `properties` says.
+        unsafe { dc.CreateBitmap(size, Some(self.data.as_ptr().cast()), self.stride(), &properties()) }
+    }
 }
 
 /// A decode under way on its worker.
-pub(super) struct Pending {
+pub(crate) struct Pending {
     /// The width asked for.
     pub width: u32,
     /// The orientation asked for: a decode that lands after Rotate turned the picture is for the old one.
@@ -130,16 +141,13 @@ impl Pending {
                 }
             }
             // A decoder that panics on a hostile file counts as a failed decode.
-            let pixels = sill::supervise::catch_panic(|| decode_on_worker(&request))
+            let pixels = sill::supervise::catch_panic(|| in_own_apartment(|| decode(&request)))
                 .unwrap_or_else(|_| Err(windows::core::Error::new(E_FAIL, "the decoder panicked")));
             // A closed preview dropped the receiver; its pixels go with the thread.
             let _ = send.send(pixels);
             worker_done.store(true, Ordering::Release);
             drop(slot);
-            // Wakes the card's loop at once rather than at its next `DECODE_POLL` look (8 ms later on average). The
-            // posted WM_NULL has no window, so dispatching it does nothing; a full queue means the loop is awake.
-            // SAFETY: posting a message with no pointers to a thread's queue.
-            let _ = unsafe { PostThreadMessageW(card_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+            wake(card_thread);
         })?;
         Ok(Some(Pending { width, orient, reply, done, hurried, worker }))
     }
@@ -154,6 +162,15 @@ impl Pending {
     /// Whether the worker has answered, so the card should draw now.
     pub fn finished(&self) -> bool {
         self.done.load(Ordering::Acquire)
+    }
+
+    /// The answer, if the worker gives it within `wait`.
+    pub fn wait(&self, wait: Duration) -> Option<Result<Pixels>> {
+        match self.reply.recv_timeout(wait) {
+            Ok(answer) => Some(answer),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Err(ended())),
+        }
     }
 
     /// The answer once there is one.
@@ -176,15 +193,23 @@ fn ended() -> windows::core::Error {
     windows::core::Error::new(E_FAIL, "the decode worker ended")
 }
 
-fn decode_on_worker(request: &Request) -> Result<Pixels> {
+/// Wakes the card's loop when a worker is done, at once rather than at its next `DECODE_POLL` look (8 ms later on
+/// average). The posted WM_NULL has no window, so dispatching it does nothing; a full queue means the loop is awake.
+pub(crate) fn wake(card_thread: u32) {
+    // SAFETY: posting a message with no pointers to a thread's queue.
+    let _ = unsafe { PostThreadMessageW(card_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+}
+
+/// Runs `work` in a COM apartment of this worker thread's own. `work` must drop every COM object it makes.
+pub(crate) fn in_own_apartment<T>(work: impl FnOnce() -> T) -> T {
     // SAFETY: this thread's own apartment, entered here and left below once everything made in it is dropped.
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let pixels = decode(request);
+    let result = work();
     if com.is_ok() {
-        // SAFETY: balances the successful CoInitializeEx above; `decode` dropped its COM objects when it returned.
+        // SAFETY: balances the successful CoInitializeEx above; `work` dropped its COM objects when it returned.
         unsafe { CoUninitialize() };
     }
-    pixels
+    result
 }
 
 /// The decode chain: shrink first (Fant), so a JPEG or HEIC decoder can skip work, then turn, then the profile.

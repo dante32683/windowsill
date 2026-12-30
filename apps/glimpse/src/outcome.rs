@@ -5,8 +5,8 @@ use markup::outcome::MAX_REASON;
 pub use markup::outcome::{failure, short_reason, win32_code};
 use std::fmt::Display;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL, ERROR_PATH_NOT_FOUND,
-    ERROR_SHARING_VIOLATION, ERROR_WRITE_PROTECT,
+    ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_WRITE_PROTECT,
 };
 
 /// A Windows error whose system text is too long for the card ("There is not enough space on the disk." is 38
@@ -17,6 +17,7 @@ pub fn os_reason(code: u32) -> Option<&'static str> {
         (ERROR_HANDLE_DISK_FULL, "Disk full"),
         (ERROR_ACCESS_DENIED, "Access denied"),
         (ERROR_WRITE_PROTECT, "Disk is write-protected"),
+        (ERROR_FILE_NOT_FOUND, "File missing"),
         (ERROR_PATH_NOT_FOUND, "Folder missing"),
         (ERROR_SHARING_VIOLATION, "File in use"),
         (ERROR_FILENAME_EXCED_RANGE, "Path too long"),
@@ -90,8 +91,8 @@ pub fn is_current(done_id: u64, current_id: u64) -> bool {
     done_id == current_id
 }
 
-/// An editor completion can only dismiss the capture whose card launched it.
-pub fn editor_is_current(opening: Option<u64>, done_id: u64, current_id: u64) -> bool {
+/// The end of an open (the editor, or a recording's player) can only dismiss the capture whose card asked for it.
+pub fn open_is_current(opening: Option<u64>, done_id: u64, current_id: u64) -> bool {
     opening == Some(done_id) && is_current(done_id, current_id)
 }
 
@@ -197,10 +198,10 @@ mod tests {
 
     #[test]
     fn editor_ready_cannot_dismiss_a_newer_card_or_repeat_a_completion() {
-        assert!(editor_is_current(Some(4), 4, 4));
-        assert!(!editor_is_current(Some(5), 4, 5));
-        assert!(!editor_is_current(Some(4), 4, 5));
-        assert!(!editor_is_current(None, 4, 4));
+        assert!(open_is_current(Some(4), 4, 4));
+        assert!(!open_is_current(Some(5), 4, 5));
+        assert!(!open_is_current(Some(4), 4, 5));
+        assert!(!open_is_current(None, 4, 4));
     }
 
     #[test]

@@ -299,7 +299,7 @@ fn crashes_older_than_the_window_stop_counting() {
 
 #[test]
 fn quit_from_the_restarted_child_ends_the_supervisor() {
-    // `<app> quit` during a restart's gap waits for the new child's host window (`single::RESIDENT_START_GRACE`)
+    // `<app> quit` during a restart's gap waits for the new child's host window (`single::OWN_COPY_START_GRACE`)
     // and closes it; the supervisor sees that child exit 0 and must not start another.
     let out = supervise_script(
         &[

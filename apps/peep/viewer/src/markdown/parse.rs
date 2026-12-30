@@ -91,6 +91,15 @@ const MAX_LAYOUT_BYTES: usize = 28 * 1024 * 1024;
 const BLOCK_LAYOUT_BYTES: usize = 22 * 1024;
 const CELL_LAYOUT_BYTES: usize = 20 * 1024;
 const MARKER_LAYOUT_BYTES: usize = 2 * 1024;
+// The charges above leave out the text's length. Layout can't yield inside one top-level block, and on a laptop
+// (budget_bench.rs, `opening_measure`) it took 0.2 ms per thousand UTF-16 units and kept 32 to 40 bytes per unit: a
+// block at its cap costs about 0.1 s before the card can show, and a document at its cap about 40 MiB.
+const MAX_BLOCK_UNITS: usize = 512 * 1024;
+const MAX_TEXT_UNITS: usize = 1024 * 1024;
+// DirectWrite's cost per styled run grows with the runs already in that layout: 4,000 took up to 98 ms, 16,000 a
+// second. `RUN_UNITS` is what a run counts for in its top-level block, so many such paragraphs can't share one.
+const MAX_LAYOUT_RUNS: usize = 4_000;
+const RUN_UNITS: usize = 64;
 
 enum Cont {
     Quote(Vec<Block>),
@@ -126,7 +135,13 @@ struct Parse {
     layout_bytes: usize,
     list_items: usize,
     table_cells: usize,
+    /// Text and styled runs retained in the top-level block being read, and text in the document, in UTF-16 units.
+    block_units: usize,
+    text_units: usize,
+    /// A budget ran out: nothing more is kept.
     limited: bool,
+    /// The text ran out inside a block: its first part is still kept, and reading stops.
+    text_full: bool,
 }
 
 impl Parse {
@@ -176,7 +191,36 @@ impl Parse {
                 Some(li) => li.blocks.push(b),
                 None => items.push(Li { task: None, blocks: vec![b] }),
             },
-            None => self.root.push(b),
+            None => {
+                self.root.push(b);
+                self.block_units = 0;
+            }
+        }
+    }
+
+    /// The part of `s` that the text budgets still have room for, charged to them.
+    fn take<'a>(&mut self, s: &'a str) -> &'a str {
+        let left = (MAX_BLOCK_UNITS.saturating_sub(self.block_units)).min(MAX_TEXT_UNITS.saturating_sub(self.text_units));
+        let (mut units, mut end) = (0, 0);
+        for c in s.chars() {
+            if units + c.len_utf16() > left {
+                self.text_full = true;
+                break;
+            }
+            units += c.len_utf16();
+            end += c.len_utf8();
+        }
+        self.block_units += units;
+        self.text_units += units;
+        &s[..end]
+    }
+
+    /// Styles the current text from `start` on.
+    fn span(&mut self, start: u32, flag: u8) {
+        if self.cur.len > start {
+            self.cur.spans.push((start, self.cur.len, flag));
+            self.block_units += RUN_UNITS;
+            self.text_full |= self.cur.spans.len() >= MAX_LAYOUT_RUNS;
         }
     }
 
@@ -238,15 +282,14 @@ impl Parse {
     /// Inline math joins the current text in the math font; inside an image's alt text it is plain text.
     fn inline_math(&mut self, tex: &str) {
         let text = super::tex::to_unicode(tex);
+        let text = self.take(&text);
         if let Some((_, alt)) = &mut self.image {
-            alt.push_str(&text);
+            alt.push_str(text);
             return;
         }
         let start = self.cur.len;
-        self.cur.push(&text);
-        if self.cur.len > start {
-            self.cur.spans.push((start, self.cur.len, MATH));
-        }
+        self.cur.push(text);
+        self.span(start, MATH);
     }
 
     /// Display math ends the paragraph it sits in and stands as its own block. In a heading, a table cell, or an
@@ -259,7 +302,7 @@ impl Parse {
         self.cur.trim_end();
         self.flush();
         let mut math = Inline::default();
-        math.push(&super::tex::to_unicode(tex));
+        math.push(self.take(&super::tex::to_unicode(tex)));
         math.spans.push((0, math.len, MATH));
         self.push(Block::Math(math));
         // Emphasis open around the display carries on into the text after it, which starts a new paragraph.
@@ -275,9 +318,7 @@ impl Parse {
     fn close(&mut self, flag: u8) {
         if let Some(i) = self.styles.iter().rposition(|s| s.0 == flag) {
             let (_, start) = self.styles.remove(i);
-            if self.cur.len > start {
-                self.cur.spans.push((start, self.cur.len, flag));
-            }
+            self.span(start, flag);
         }
     }
 
@@ -415,21 +456,23 @@ impl Parse {
                 _ => {}
             },
             Event::Text(t) => {
+                let t = self.take(&t);
                 if let Some((_, code)) = &mut self.code {
-                    code.push_str(&t);
+                    code.push_str(t);
                 } else if let Some((_, alt)) = &mut self.image {
-                    alt.push_str(&t);
+                    alt.push_str(t);
                 } else {
-                    self.cur.push(&t);
+                    self.cur.push(t);
                 }
             }
             Event::Code(t) => {
+                let t = self.take(&t);
                 if let Some((_, alt)) = &mut self.image {
-                    alt.push_str(&t);
+                    alt.push_str(t);
                 } else {
                     let start = self.cur.len;
-                    self.cur.push(&t);
-                    self.cur.spans.push((start, self.cur.len, CODE));
+                    self.cur.push(t);
+                    self.span(start, CODE);
                 }
             }
             Event::InlineMath(t) => self.inline_math(&t),
@@ -477,7 +520,7 @@ pub(crate) fn parse(src: &str) -> Parsed {
             _ => {}
         }
         p.event(ev);
-        if p.limited {
+        if p.limited || p.text_full {
             break;
         }
     }
@@ -485,7 +528,7 @@ pub(crate) fn parse(src: &str) -> Parsed {
         p.event(Event::End(end));
     }
     p.flush();
-    Parsed { blocks: p.root, cut: p.limited }
+    Parsed { blocks: p.root, cut: p.limited || p.text_full }
 }
 
 /// True if any code block has a language, so syntax colors are worth loading.
@@ -550,7 +593,7 @@ mod tests {
         blocks
             .iter()
             .map(|b| match b {
-                Block::Para(i) => i.text.clone(),
+                Block::Heading(_, i) | Block::Para(i) => i.text.clone(),
                 Block::Quote(v) => text_of(v),
                 Block::List { items, .. } => items.iter().map(|li| text_of(&li.blocks)).collect(),
                 _ => String::new(),
@@ -761,6 +804,49 @@ mod tests {
     fn prices_stay_text() {
         let b = parse("It costs $5 and $10.");
         assert!(matches!(&b[0], Block::Para(p) if p.text == "It costs $5 and $10." && p.spans.is_empty()), "{b:?}");
+    }
+
+    /// The text length of the whole document, in UTF-16 units.
+    fn units(blocks: &[Block]) -> usize {
+        text_of(blocks).encode_utf16().count()
+    }
+
+    #[test]
+    fn one_long_block_keeps_its_first_part() {
+        // Layout can't yield inside a block, so its length is bounded too.
+        let words = "word ".repeat(MAX_BLOCK_UNITS / 5 + 100);
+        for src in [words.clone(), format!("> {words}"), format!("- {words}"), format!("# {words}")] {
+            let result = super::parse(&format!("{src}\n\nafter"));
+            assert!(result.cut);
+            assert_eq!(result.blocks.len(), 1);
+            assert!((MAX_BLOCK_UNITS - 1..=MAX_BLOCK_UNITS).contains(&units(&result.blocks)));
+        }
+        let code = super::parse(&format!("```\n{}```\n\nafter", "let x = 1;\n".repeat(MAX_BLOCK_UNITS / 11 + 100)));
+        assert!(code.cut);
+        assert!(matches!(code.blocks.as_slice(), [Block::Code { text, .. }] if text.len() == MAX_BLOCK_UNITS));
+        // A character outside the basic plane takes two units and isn't split.
+        let wide = super::parse(&format!("x{}", "\u{1F600}".repeat(MAX_BLOCK_UNITS / 2)));
+        assert!(wide.cut);
+        assert_eq!(units(&wide.blocks), MAX_BLOCK_UNITS - 1);
+    }
+
+    #[test]
+    fn the_text_budget_is_per_block_then_per_document() {
+        let half = "word ".repeat(MAX_BLOCK_UNITS / 10);
+        let two = super::parse(&format!("{half}\n\n{half}\n\n{half}"));
+        assert!(!two.cut, "three blocks, each under the block cap");
+        let many = super::parse(&format!("{half}\n\n").repeat(6));
+        assert!(many.cut);
+        assert!((MAX_TEXT_UNITS - 8..=MAX_TEXT_UNITS).contains(&units(&many.blocks)));
+    }
+
+    #[test]
+    fn a_paragraph_holds_a_bounded_number_of_styled_runs() {
+        let result = super::parse(&"`code` word ".repeat(MAX_LAYOUT_RUNS * 2));
+        assert!(result.cut);
+        assert!(matches!(result.blocks.as_slice(), [Block::Para(p)] if p.spans.len() == MAX_LAYOUT_RUNS));
+        // Runs spread over a list's items are each in a layout of their own.
+        assert!(!super::parse(&"- `a` and **b** and [c](d)\n".repeat(MAX_LIST_ITEMS)).cut);
     }
 
     #[test]

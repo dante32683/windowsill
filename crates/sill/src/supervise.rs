@@ -12,8 +12,9 @@
 //! the driver's memory). After at least `RECYCLE_MIN_RUN` it is relaunched at once with `RECYCLED_FLAG`, spending
 //! none of the restart budget; sooner, it counts as a crash, so a recycle loop meets the same limit.
 //!
-//! The supervisor's caller holds the app's single-instance mutex (Glimpse and Peep create it before `run`), so a
-//! second start during a restart's gap finds the app running instead of starting another copy.
+//! The supervisor holds the app's single-instance claim (every app but Banners takes it before `run`), so a second
+//! start during a restart's gap finds the app running instead of starting another copy. It lets go of the claim when
+//! it gives up, so the app can be started again while the message is still open.
 //!
 //! Why the app supervises itself instead of Task Scheduler's restart settings or `RegisterApplicationRestart`:
 //! `docs/decisions.md`, crash restart.
@@ -301,6 +302,7 @@ fn supervise(setup: &Setup) -> Role {
                 hex(code)
             ));
             (setup.on_stop)();
+            crate::single::release();
             give_up(setup, &crashes);
             return Role::Supervisor(code);
         }

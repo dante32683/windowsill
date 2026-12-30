@@ -49,6 +49,8 @@ pub struct State {
     pub rows: Vec<Row>,
     /// The finished conversion's own title and subtitle rules, once it has finished.
     pub batch: Option<Batch>,
+    /// Every file of the last finished job was converted (or restored), so the track may finish full.
+    pub complete: bool,
 }
 
 impl State {
@@ -67,6 +69,7 @@ impl State {
     /// Takes in a finished conversion: its title, line, and each file's result.
     pub fn finish_conversion(&mut self, outcome: Outcome) {
         self.work = Work::Idle;
+        self.complete = all_done(&outcome);
         self.title = outcome.title;
         self.line = outcome.line;
         self.sticky = outcome.sticky;
@@ -86,6 +89,7 @@ impl State {
         let Work::Restoring(targets) = std::mem::replace(&mut self.work, Work::Idle) else {
             return;
         };
+        self.complete = all_done(&outcome);
         for (&index, result) in targets.iter().zip(outcome.rows) {
             self.apply_restored(index, result);
         }
@@ -189,7 +193,9 @@ impl State {
     /// converting, one per restored row while restoring).
     pub fn view(&self, fractions: &[f64]) -> View {
         let running = self.work != Work::Idle;
-        let progress = if !running {
+        let progress = if !running && self.complete {
+            Progress::Complete
+        } else if !running {
             Progress::None
         } else {
             measured_fraction(fractions).map_or(Progress::Indeterminate, Progress::Measured)
@@ -211,6 +217,11 @@ impl State {
             },
         }
     }
+}
+
+/// Whether every file was converted (or restored). An outcome without rows is a job that couldn't run.
+fn all_done(outcome: &Outcome) -> bool {
+    !outcome.rows.is_empty() && outcome.rows.iter().all(|row| row.ok)
 }
 
 /// The mean of the per-file fractions, or none while nothing has reported yet (so the bar stays indeterminate).
@@ -249,6 +260,7 @@ mod tests {
                 .map(|i| row(&format!("{i}.png → {i}.webp"), Undo::Never))
                 .collect(),
             batch: None,
+            complete: false,
         }
     }
     fn outcome_row(label: &str, ok: bool, undo: Option<&str>) -> RowOutcome {
@@ -332,6 +344,32 @@ mod tests {
             RowDetail::Text("Couldn't access this file".into())
         );
         assert_eq!(s.restorable().len(), 2);
+    }
+
+    #[test]
+    fn only_a_job_that_did_every_file_finishes_its_track_full() {
+        let finish = |oks: &[bool]| {
+            let mut s = state(oks.len().max(1), Work::Converting);
+            let rows = oks
+                .iter()
+                .map(|ok| outcome_row("a", *ok, ok.then_some("a.webp")));
+            s.finish_conversion(outcome(rows.collect(), "Converted", false));
+            s
+        };
+        assert_eq!(finish(&[true]).view(&[]).progress, Progress::Complete);
+        assert_eq!(finish(&[true, false]).view(&[]).progress, Progress::None);
+        assert_eq!(finish(&[false]).view(&[]).progress, Progress::None);
+        assert_eq!(finish(&[]).view(&[]).progress, Progress::None);
+        // An Undo is a job of its own.
+        let mut s = finish(&[true]);
+        s.work = Work::Restoring(vec![0]);
+        assert_eq!(s.view(&[0.0]).progress, Progress::Indeterminate);
+        s.finish_restore(outcome(
+            vec![outcome_row("a", false, None)],
+            "Couldn't restore a",
+            true,
+        ));
+        assert_eq!(s.view(&[]).progress, Progress::None);
     }
 
     #[test]

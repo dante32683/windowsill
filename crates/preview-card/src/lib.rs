@@ -172,7 +172,6 @@ pub use card::Card;
 pub use deck::{Deck, DeckHost, Opened, Renamed, Slot};
 pub use jobs::{News, Pick, on_work_done, wait_for_work, work_running};
 pub use keys::zoom_key;
-pub use motion::animations_enabled;
 pub use pacer::Pacer;
 pub use spare::{drop_expired_spare, drop_spare, shutdown, spare_expiry};
 pub use title::name_of;

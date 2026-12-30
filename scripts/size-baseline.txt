@@ -3,4 +3,4 @@
 apps/banners/tests/engine.rs 1035
 apps/peep/viewer/src/pe.rs 1103
 apps/stash/src/app.rs 1277
-apps/stash/src/panel.rs 1304
+apps/stash/src/panel.rs 1295

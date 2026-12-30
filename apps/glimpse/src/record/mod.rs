@@ -94,17 +94,31 @@ impl AudioFailureReason {
     }
 }
 
+/// What went wrong with a source.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    /// It never opened.
+    Start(AudioFailureReason),
+    /// It was recording, then stopped for good.
+    Dropout(AudioFailureReason),
+    /// It lost its device and then found another, or the recording ended while it looked: a stretch is silent.
+    Gap,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct AudioFailure {
     kind: Kind,
-    interrupted: bool,
-    reason: AudioFailureReason,
+    fault: Fault,
 }
 
 impl AudioFailure {
     pub fn message(self) -> String {
-        let action = if self.interrupted { "keep recording" } else { "start" };
-        format!("Couldn't {action} {}: {}", self.kind.name(), self.reason.label())
+        let name = self.kind.name();
+        match self.fault {
+            Fault::Start(reason) => format!("Couldn't start {name}: {}", reason.label()),
+            Fault::Dropout(reason) => format!("Couldn't keep recording {name}: {}", reason.label()),
+            Fault::Gap => format!("Couldn't record {name} for a moment"),
+        }
     }
 }
 
@@ -118,8 +132,11 @@ struct AudioFailures {
 
 impl AudioFailures {
     fn remember(&mut self, failure: AudioFailure) {
-        let current = if failure.kind == Kind::System { &mut self.system } else { &mut self.mic };
-        *current = Some(failure);
+        // A gap is over, or the recording is, so it isn't the toggle's current state.
+        if failure.fault != Fault::Gap {
+            let current = if failure.kind == Kind::System { &mut self.system } else { &mut self.mic };
+            *current = Some(failure);
+        }
         if !self.history.contains(&failure) {
             self.history.push(failure);
         }
@@ -423,20 +440,25 @@ fn run(starts: &Receiver<Start>, control: &Control, order: &[video::Codec]) -> w
 struct Rejoin {
     since: Instant,
     next: Instant,
+    /// An attempt failed while the recording was running, so at least `REJOIN_RETRY` of the source is missing. A first
+    /// attempt that works leaves no more silence than an ordinary change of device, which isn't reported.
+    missed: bool,
 }
 
 impl Rejoin {
     /// Starts looking at `now`; the first attempt is due at once.
     fn start(now: Instant) -> Self {
-        Rejoin { since: now, next: now }
+        Rejoin { since: now, next: now, missed: false }
     }
 
     fn due(&self, now: Instant) -> bool {
         now >= self.next
     }
 
-    fn failed_attempt(&mut self, now: Instant) {
+    /// `recording` is false while paused, when a missing source costs nothing.
+    fn failed_attempt(&mut self, now: Instant, recording: bool) {
         self.next = now + REJOIN_RETRY;
+        self.missed |= recording;
     }
 
     /// A device change arrived: try again at once rather than waiting out the retry.
@@ -498,8 +520,18 @@ impl Slot {
         }
     }
 
+    /// Ends the search for a device without a failure: one was found, the toggle went off, or the recording ended. The
+    /// card notes the stretch it missed, if any.
+    fn end_search(&mut self, control: &Control, kind: Kind) {
+        if self.rejoin.take().is_some_and(|rejoin| rejoin.missed) {
+            let gap = AudioFailure { kind, fault: Fault::Gap };
+            crate::app::log(&gap.message());
+            control.remember_audio_failure(gap);
+        }
+    }
+
     /// Looks for a device after the old one went away. Gives up with the card's note after `REJOIN_LIMIT`.
-    fn rejoin(&mut self, control: &Control, kind: Kind, now: Instant, on: &AtomicBool, failed: &AtomicBool) {
+    fn rejoin(&mut self, control: &Control, kind: Kind, now: Instant, keep: bool, on: &AtomicBool, failed: &AtomicBool) {
         let Some(rejoin) = &mut self.rejoin else { return };
         if !rejoin.due(now) {
             return;
@@ -507,14 +539,14 @@ impl Slot {
         match Source::open(kind) {
             Ok(source) => {
                 self.source = Some(source);
-                self.rejoin = None;
                 crate::app::log(&format!("{} found a device again", kind.name()));
+                self.end_search(control, kind);
             }
             Err(error) if rejoin.gave_up(now) => {
-                remember_failure(control, kind, true, &error);
+                remember_failure(control, kind, Fault::Dropout, &error);
                 self.fail(on, failed);
             }
-            Err(_) => rejoin.failed_attempt(now),
+            Err(_) => rejoin.failed_attempt(now, keep),
         }
     }
 }
@@ -531,14 +563,15 @@ impl Audio {
             // Always taken, so a change that arrives while the toggle is off doesn't linger.
             let changed = self.watch.as_ref().is_some_and(|watch| watch.take(kind));
             if !on.load(Ordering::Relaxed) {
-                *slot = Slot::default();
+                slot.end_search(control, kind);
+                slot.source = None;
                 continue;
             }
             if slot.source.is_none() && slot.rejoin.is_none() {
                 match Source::open(kind) {
                     Ok(source) => slot.source = Some(source),
                     Err(error) => {
-                        remember_failure(control, kind, false, &error);
+                        remember_failure(control, kind, Fault::Start, &error);
                         slot.fail(on, failed);
                     }
                 }
@@ -548,7 +581,7 @@ impl Audio {
                     None => slot.follow_default(kind, keep),
                 }
             }
-            slot.rejoin(control, kind, now, on, failed);
+            slot.rejoin(control, kind, now, keep, on, failed);
             if let Some(source) = &mut slot.source
                 && let Err(error) = source.drain(keep)
             {
@@ -557,11 +590,17 @@ impl Audio {
                     slot.source = None;
                     slot.rejoin = Some(Rejoin::start(now));
                 } else {
-                    remember_failure(control, kind, true, &error);
+                    remember_failure(control, kind, Fault::Dropout, &error);
                     slot.fail(on, failed);
                 }
             }
         }
+    }
+
+    /// The recording is over: a source still looking for a device leaves its gap to the card.
+    fn finish(mut self, control: &Control) {
+        self.system.end_search(control, Kind::System);
+        self.mic.end_search(control, Kind::Mic);
     }
 
     /// Mixes `frames` of audio from the open sources (at most `MAX_AUDIO_BLOCK_FRAMES`, which callers keep to).
@@ -572,8 +611,8 @@ impl Audio {
     }
 }
 
-fn remember_failure(control: &Control, kind: Kind, interrupted: bool, error: &windows::core::Error) {
-    let failure = AudioFailure { kind, interrupted, reason: AudioFailureReason::from_error(error) };
+fn remember_failure(control: &Control, kind: Kind, fault: impl Fn(AudioFailureReason) -> Fault, error: &windows::core::Error) {
+    let failure = AudioFailure { kind, fault: fault(AudioFailureReason::from_error(error)) };
     crate::app::log(&format!("{} ({error})", failure.message()));
     // Publish the reason before fail_source turns on the flag the pill observes.
     control.remember_audio_failure(failure);
@@ -698,7 +737,7 @@ fn record(
             break;
         }
     }
-    drop(sound);
+    sound.finish(control);
     let length = slot_written.map_or(Duration::ZERO, |s| period * (s as u32 + 1));
     if let (Some(error), 0) = (&failure, frames) {
         // Nothing was written, so there is no file worth keeping: report the error that ended it.
@@ -780,7 +819,7 @@ mod tests {
     #[test]
     fn retry_clears_current_warning_but_keeps_missing_audio_in_the_summary() {
         let control = Control::default();
-        let startup = AudioFailure { kind: Kind::Mic, interrupted: false, reason: AudioFailureReason::AccessDenied };
+        let startup = AudioFailure { kind: Kind::Mic, fault: Fault::Start(AudioFailureReason::AccessDenied) };
         control.remember_audio_failure(startup);
         control.mic_failed.store(true, Ordering::Relaxed);
         assert_eq!(control.audio_failures().1.map(AudioFailure::message), Some(startup.message()));
@@ -791,7 +830,7 @@ mod tests {
         assert!(control.audio_failures().1.is_none());
         assert_eq!(control.audio_failure_summary(), Some(startup.message()));
 
-        let dropout = AudioFailure { kind: Kind::Mic, interrupted: true, reason: AudioFailureReason::Disconnected };
+        let dropout = AudioFailure { kind: Kind::Mic, fault: Fault::Dropout(AudioFailureReason::Disconnected) };
         control.remember_audio_failure(dropout);
         control.mic_failed.store(true, Ordering::Relaxed);
         assert_eq!(control.audio_failures().1.map(AudioFailure::message), Some(dropout.message()));
@@ -802,8 +841,8 @@ mod tests {
     fn failure_history_keeps_distinct_sources_and_reasons_without_duplicate_retries() {
         let mut failures = AudioFailures::default();
         assert!(failures.summary().is_none());
-        let system = AudioFailure { kind: Kind::System, interrupted: true, reason: AudioFailureReason::Disconnected };
-        let mic = AudioFailure { kind: Kind::Mic, interrupted: false, reason: AudioFailureReason::InUse };
+        let system = AudioFailure { kind: Kind::System, fault: Fault::Dropout(AudioFailureReason::Disconnected) };
+        let mic = AudioFailure { kind: Kind::Mic, fault: Fault::Start(AudioFailureReason::InUse) };
         failures.remember(system);
         failures.remember(system);
         failures.remember(mic);
@@ -822,8 +861,7 @@ mod tests {
             (ERROR_NOT_FOUND.to_hresult(), "no audio device"),
             (windows::Win32::Foundation::E_FAIL, "audio device failed"),
         ] {
-            let failure =
-                AudioFailure { kind: Kind::System, interrupted: false, reason: AudioFailureReason::from_error(&code.into()) };
+            let failure = AudioFailure { kind: Kind::System, fault: Fault::Start(AudioFailureReason::from_error(&code.into())) };
             assert_eq!(failure.message(), format!("Couldn't start system audio: {expected}"));
         }
     }
@@ -834,18 +872,60 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut rejoin = Rejoin::start(t0);
         assert!(rejoin.due(t0));
-        rejoin.failed_attempt(t0);
+        rejoin.failed_attempt(t0, true);
         assert!(!rejoin.due(at(100)));
         assert!(rejoin.due(at(250)));
         assert!(!rejoin.gave_up(at(2900)));
         assert!(rejoin.gave_up(at(3000)));
     }
 
+    /// A slot whose device went away, after one attempt to find another.
+    fn searching(attempt_failed: bool, recording: bool) -> Slot {
+        let now = Instant::now();
+        let mut rejoin = Rejoin::start(now);
+        if attempt_failed {
+            rejoin.failed_attempt(now, recording);
+        }
+        Slot { source: None, rejoin: Some(rejoin) }
+    }
+
+    #[test]
+    fn a_source_that_came_back_leaves_its_gap_on_the_card_but_not_on_the_pill() {
+        let control = Control::default();
+        searching(true, true).end_search(&control, Kind::Mic);
+        assert_eq!(control.audio_failure_summary().as_deref(), Some("Couldn't record the microphone for a moment"));
+        // The toggle is on and working again, so neither its glyph nor its hover text reports a failure.
+        assert!(control.audio_failures().1.is_none());
+        // A second gap reads the same; one on the other source too is "some audio".
+        searching(true, true).end_search(&control, Kind::Mic);
+        assert_eq!(control.audio_failure_summary().as_deref(), Some("Couldn't record the microphone for a moment"));
+        searching(true, true).end_search(&control, Kind::System);
+        assert_eq!(control.audio_failure_summary().as_deref(), Some(MISSING_AUDIO));
+    }
+
+    #[test]
+    fn a_device_replaced_at_once_or_during_a_pause_is_not_reported() {
+        for slot in [searching(false, true), searching(true, false), Slot::default()] {
+            let mut slot = slot;
+            let control = Control::default();
+            slot.end_search(&control, Kind::System);
+            assert!(slot.rejoin.is_none());
+            assert_eq!(control.audio_failure_summary(), None);
+        }
+    }
+
+    #[test]
+    fn a_stop_while_a_source_looks_for_a_device_reports_the_gap() {
+        let control = Control::default();
+        Audio { system: searching(true, true), mic: Slot::default(), watch: None }.finish(&control);
+        assert_eq!(control.audio_failure_summary().as_deref(), Some("Couldn't record system audio for a moment"));
+    }
+
     #[test]
     fn a_device_change_during_a_rejoin_retries_at_once() {
         let t0 = Instant::now();
         let mut rejoin = Rejoin::start(t0);
-        rejoin.failed_attempt(t0);
+        rejoin.failed_attempt(t0, true);
         let soon = t0 + Duration::from_millis(40);
         assert!(!rejoin.due(soon));
         rejoin.poke(soon);

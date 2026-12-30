@@ -4,14 +4,15 @@
 use crate::app::{self, Event};
 use crate::capture::Rect;
 use crate::paint::{
-    BUTTON_FONT, ButtonPainter, DETAIL, ROW_DETAIL, ROW_NAME, TITLE, TRACK_BOTTOM_DIP,
-    TRACK_HEIGHT_DIP, TRACK_RADIUS_DIP, accent_color, draw_text, draw_track, measure, one_line,
-    paint_rim, text_format,
+    BUTTON_FONT, ButtonPainter, DETAIL, ROW_DETAIL, ROW_NAME, TITLE, TRACK_HEIGHT_DIP,
+    TRACK_RADIUS_DIP, accent_color, draw_text, draw_track, measure, one_line, paint_rim,
+    text_format,
 };
 use crate::spring;
 use crate::surface::{graphics_device, painted_brush, solid, sprite};
 use crate::theme;
 use crate::tip::Tip;
+use crate::track_finish::{TrackFinish, TrackRect, bottom_track};
 use crate::view::{
     self, Area, Hit, Label, Layout, Metrics, Progress, RowDetail, SWEEP_SEGMENT, Targets, View,
 };
@@ -149,20 +150,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     }
 }
 
-/// Windows' "Animation effects" setting. Defaults to on if the query fails.
-fn animations_enabled() -> bool {
-    let mut on = windows::core::BOOL(1);
-    let read = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some(&raw mut on as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    read.is_err() || on.as_bool()
-}
-
 /// How far the card starts from its resting place: it settles in place when animations are off.
 fn entry_offset(slide: f64, animate: bool) -> f64 {
     if animate { slide } else { 0.0 }
@@ -224,6 +211,9 @@ pub struct Card {
     sweep_track_w: f64,
     sweeping: bool,
     sweep_clock: f64,
+    /// What the track shows, so the next state knows whether a job just ended.
+    progress: Progress,
+    track_finish: TrackFinish,
     compositor: Compositor,
     device: CompositionGraphicsDevice,
     content: SpriteVisual,
@@ -377,6 +367,7 @@ impl Card {
         root.Children()?.InsertAtTop(&sweep_clip)?;
         let sweep = compositor.CreateSpriteVisual()?;
         sweep_clip.Children()?.InsertAtTop(&sweep)?;
+        let track_finish = TrackFinish::new(&compositor, &root)?;
 
         let white = Rgba {
             r: u8::MAX,
@@ -408,7 +399,7 @@ impl Card {
         }
 
         let slide = (spring::ENTRY_SLIDE_DIP * scale).round();
-        let animate = animations_enabled();
+        let animate = sill::motion::animations_enabled();
         let mut x = Spring::new(spring::FRAME, entry_offset(slide, animate));
         x.target = 0.0;
         // Both popups share one D3D/D2D device; a second device only duplicates driver allocations.
@@ -439,6 +430,8 @@ impl Card {
             sweep_track_w: 0.0,
             sweeping: false,
             sweep_clock: 0.0,
+            progress: Progress::None,
+            track_finish,
             targets: Targets {
                 body: Area {
                     x: 0,
@@ -576,18 +569,17 @@ impl Card {
     }
 
     /// Show or hide the indeterminate sweep over the card's own bottom track.
-    fn apply_sweep(&mut self, on: bool, layout: &Layout) -> Result<()> {
+    fn apply_sweep(&mut self, on: bool, track: TrackRect) -> Result<()> {
         self.sweeping = on;
         self.sweep_clip.SetIsVisible(on)?;
         if !on {
             return Ok(());
         }
         let scale = self.scale as f32;
-        let track_w = f64::from(layout.w as f32 - 2.0 * layout.inset);
-        let track_h = TRACK_HEIGHT_DIP * scale;
+        let (track_w, track_h) = (f64::from(track.w), track.h);
         self.sweep_clip.SetOffset(Vector3 {
-            X: layout.inset,
-            Y: layout.h as f32 - (TRACK_BOTTOM_DIP + TRACK_HEIGHT_DIP) * scale,
+            X: track.x,
+            Y: track.y,
             Z: 0.0,
         })?;
         self.sweep_clip.SetSize(Vector2 {
@@ -691,7 +683,15 @@ impl Card {
         let layout = view::layout(view, &metrics, self.scale);
         self.resize(layout.w, layout.h)?;
         self.apply_buttons(&layout)?;
-        self.apply_sweep(view.progress == Progress::Indeterminate, &layout)?;
+        let track = bottom_track((layout.w, layout.h), layout.inset, scale);
+        self.apply_sweep(view.progress == Progress::Indeterminate, track)?;
+        let before = std::mem::replace(&mut self.progress, view.progress.clone());
+        // Without animations, or before the card has shown, the track is just gone at the result.
+        if self.animate && self.shown {
+            let look = (&self.device, self.accent, scale);
+            self.track_finish
+                .follow((&before, &view.progress), track, look)?;
+        }
 
         let targets = layout.targets();
         if self.targets != targets {
@@ -764,13 +764,9 @@ impl Card {
                         }
                     }
                 }
-                let bottom_track = (
-                    inset,
-                    w - inset,
-                    h - (TRACK_BOTTOM_DIP + TRACK_HEIGHT_DIP) * scale,
-                );
+                let bottom_track = (track.x, track.x + track.w, track.y);
                 match view.progress {
-                    Progress::None => {}
+                    Progress::None | Progress::Complete => {}
                     Progress::Indeterminate => draw_track(dc, accent, scale, bottom_track, None)?,
                     Progress::Measured(fraction) => {
                         draw_track(dc, accent, scale, bottom_track, Some(fraction))?;
@@ -845,7 +841,12 @@ impl Card {
 
     /// Wait on messages when settled, including during an unchanged measured encode.
     pub fn idle_wait(&mut self) -> Wait {
-        if !self.shown || self.moving || self.sweeping || self.exit.is_some() {
+        if !self.shown
+            || self.moving
+            || self.sweeping
+            || self.track_finish.running()
+            || self.exit.is_some()
+        {
             return Wait::Frame;
         }
         self.clock.rest();
@@ -918,6 +919,9 @@ impl Card {
             self.sweep_clock += dt.min(MAX_IDLE_FRAME_SECONDS);
             self.place_sweep(0.0)?;
         }
+        // Capped, so painting the result in the same frame can't swallow the motion.
+        self.track_finish
+            .step((dt * MILLIS_PER_SECOND).min(MAX_EXIT_FRAME_MS))?;
         let hit = if over { hit_at((cx, cy)) } else { None };
 
         let (offset, opacity, moving) = if let Some(exit) = self.exit.as_mut() {

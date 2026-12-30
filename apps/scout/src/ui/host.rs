@@ -445,8 +445,15 @@ pub(super) fn signal(message: u32) -> Result<bool> {
         Ok(true)
     }
 }
+/// Closes the running Scout, waiting for the window of one that is starting or restarting.
 pub fn quit() -> Result<()> {
-    signal(WM_CLOSE)?;
+    match Claim::decide(SINGLE_INSTANCE, CLASS, log) {
+        Claim::Become => {}
+        Claim::Running(..) => {
+            signal(WM_CLOSE)?;
+        }
+        Claim::Starting => bail!(NEVER_READY),
+    }
     Ok(())
 }
 /// Test-only input route; refuses to touch a window unless Scout is foreground.

@@ -31,7 +31,7 @@ use windows::{
 /// The suite's release version, the one home for it: the installer's displayed version (`installer/build.ps1`
 /// reads it from this line) and what the check compares GitHub's releases against. Windows file versions stay
 /// numeric (1.0.0.0), per `docs/decisions.md`, 2026-11-16.
-pub const SUITE_VERSION: &str = "1.0.0-beta.1";
+pub const SUITE_VERSION: &str = "1.0.0-beta.2";
 /// The GitHub repository whose releases the check reads: `docs/decisions.md` names the repo `windowsill` under
 /// `dante32683` (2026-11-11), and the public one keeps that name (2026-11-14). Empty turns the check into a no-op.
 pub const RELEASES_REPO: &str = "dante32683/windowsill";

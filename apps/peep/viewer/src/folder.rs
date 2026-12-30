@@ -69,11 +69,15 @@ struct Count {
 }
 impl Count {
     fn label(&self) -> String {
+        // Nothing was read, so nothing is known: not a count of none (the list says why).
+        if self.items == 0 && (self.failed || self.limited) {
+            return style::UNKNOWN_VALUE.into();
+        }
         let size = gfx::bytes(self.bytes);
-        if self.limited && self.items > 0 {
+        if self.limited {
             // Pending directories may be empty. Use a strict lower bound that is true even then.
             format!("More than {} items, at least {size}", self.items - 1)
-        } else if self.failed || self.limited {
+        } else if self.failed {
             format!("At least {} items, {size} · Couldn't finish counting", self.items)
         } else {
             format!("{} {}, {size}", self.items, if self.items == 1 { "item" } else { "items" })
@@ -86,6 +90,11 @@ struct Listing {
     failed: bool,
 }
 impl Listing {
+    /// The entries plus a closing note when some are missing. With no entries, the one line is `empty_label`, which
+    /// already says what failed or was left out.
+    fn shown_rows(&self) -> usize {
+        if self.rows.is_empty() { 1 } else { self.rows.len() + usize::from(self.omitted || self.failed) }
+    }
     fn empty_label(&self) -> &'static str {
         if self.failed {
             "Couldn't read this folder"
@@ -311,7 +320,7 @@ impl Folder {
         style::FOLDER_FALLBACK_H + style::FOLDER_SUMMARY_H + style::FOLDER_LIST_HEADER_H
     }
     fn rows(&self) -> usize {
-        self.listing.as_ref().map_or(1, |l| l.rows.len().max(1) + usize::from(l.omitted || l.failed))
+        self.listing.as_ref().map_or(1, Listing::shown_rows)
     }
     fn height(&self) -> f32 {
         Self::list_top() + self.rows() as f32 * style::FOLDER_ROW_H + style::TEXT_PAD
@@ -511,7 +520,8 @@ impl Content for Folder {
         [self.receiver.as_ref().map(|_| self.next_poll), self.bar.due(), self.glide.due()].into_iter().flatten().min()
     }
     fn facts(&self) -> Option<String> {
-        self.count.as_ref().map(Count::label)
+        // The dash of a folder that couldn't be read says nothing beside the name.
+        self.count.as_ref().map(Count::label).filter(|label| label != style::UNKNOWN_VALUE)
     }
 }
 #[cfg(test)]
@@ -622,7 +632,16 @@ mod tests {
         let root = Fixture::new();
         let count = scan(&root.0, &AtomicBool::new(false), UNHURRIED_LIMITS, |_| {});
         assert_eq!(count.label(), "0 items, 0 bytes");
-        assert!(scan(&root.0.join("missing"), &AtomicBool::new(false), UNHURRIED_LIMITS, |_| {}).failed);
+        let mut listing = None;
+        let count = scan(&root.0.join("missing"), &AtomicBool::new(false), UNHURRIED_LIMITS, |l| listing = Some(l));
+        assert!(count.failed);
+        let listing = listing.unwrap();
+        assert_eq!(listing.empty_label(), "Couldn't read this folder");
+        assert_eq!(listing.shown_rows(), 1, "an unreadable folder says so once");
+        assert_eq!(count.label(), style::UNKNOWN_VALUE, "an unreadable folder isn't an empty one");
+        assert_eq!(Count { limited: true, ..Count::default() }.label(), style::UNKNOWN_VALUE);
+        let partly = Count { items: 2, bytes: 3, failed: true, limited: false };
+        assert_eq!(partly.label(), "At least 2 items, 3 bytes · Couldn't finish counting");
         assert!(Count { items: 10, bytes: 1024, limited: true, failed: false }.label().contains("More than 9 items"));
         assert!(display_name(Path::new(&"é".repeat(MAX_NAME_CHARS + 1))).ends_with('…'));
         let mut limited_listing = None;

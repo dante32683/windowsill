@@ -259,6 +259,7 @@ fn build_revision() -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// Any label will do here: the real one follows `SUITE_VERSION`.
     const APP: &str = "Glimpse 1.0.0-beta.1";
 
     #[test]
@@ -285,7 +286,7 @@ mod tests {
             app: "Glimpse",
             log: PathBuf::from("glimpse.log"),
         };
-        assert_eq!(about.label(), APP);
+        assert_eq!(about.label(), format!("Glimpse {SUITE_VERSION}"));
     }
 
     #[test]

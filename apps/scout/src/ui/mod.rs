@@ -46,7 +46,7 @@ mod timed {
 }
 
 use actions::Action;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use geometry::*;
 use host::{Event, bring_forward, procedure, signal};
 pub use host::{debug_query, log, log_path, quit};
@@ -77,10 +77,7 @@ use windows::{
         ViewManagement::UISettings,
     },
     Win32::{
-        Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
-            RECT, WPARAM,
-        },
+        Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct2D::{
                 Common::{
@@ -103,7 +100,7 @@ use windows::{
             DataExchange::COPYDATASTRUCT,
             LibraryLoader::GetModuleHandleW,
             Ole::{OleInitialize, OleUninitialize},
-            Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId},
+            Threading::{AttachThreadInput, GetCurrentThreadId},
             WinRT::{
                 Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop},
                 CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
@@ -129,6 +126,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 const CLASS: PCWSTR = w!("ScoutPopup");
 const SINGLE_INSTANCE: PCWSTR = w!("Local\\ScoutSingleInstance");
+/// The error when another, starting Scout never got to answer.
+const NEVER_READY: &str = "Scout is starting, but its window did not become ready";
 const WM_SHOW: u32 = WM_APP + 1;
 const WM_REVEAL: u32 = WM_APP + 2;
 const WM_READY: u32 = WM_APP + 3;
@@ -446,19 +445,6 @@ impl Drop for Popup {
     }
 }
 
-/// Owns the single-instance handle across startup failures and message-loop exits.
-pub struct InstanceMutex(HANDLE);
-impl Drop for InstanceMutex {
-    fn drop(&mut self) {
-        // This guard owns the handle returned by CreateMutexW and closes it once.
-        // There is no useful recovery if native teardown itself fails.
-        unsafe {
-            // Final cleanup cannot return an error, and the handle is never reused.
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
 struct OleApartment;
 impl OleApartment {
     fn initialize() -> Result<Self> {
@@ -473,40 +459,29 @@ impl Drop for OleApartment {
     }
 }
 
-/// Whether a Scout resident is running: its single-instance mutex exists and a window of Scout's popup class
-/// belongs to Scout's exe (`sill::single`), without creating the mutex.
-pub fn resident_running() -> bool {
-    matches!(
-        Claim::decide(SINGLE_INSTANCE, CLASS, log),
-        Claim::Running(..)
-    )
+/// Whether another Scout has this start covered, found without creating the mutex. With `show_now` a running one is
+/// asked to show itself; one that quit before it could be asked covers nothing.
+pub fn another_is_running(show_now: bool) -> Result<bool> {
+    match Claim::decide(SINGLE_INSTANCE, CLASS, log) {
+        Claim::Become => Ok(false),
+        Claim::Running(..) => Ok(!show_now || signal(WM_SHOW)?),
+        Claim::Starting if show_now => bail!(NEVER_READY),
+        Claim::Starting => Ok(true),
+    }
 }
 
-/// Claims the single-instance mutex for a resident: the guard to hold while this process (or the supervisor over
-/// it) is Scout, or None when another Scout is already running, which `show_now` asks to show itself. A supervised
-/// child never calls this: its supervisor holds the guard for its whole life, so a start during a crash or recycle
-/// restart finds Scout running instead of starting a second copy.
-pub fn claim_single(show_now: bool) -> Result<Option<InstanceMutex>> {
-    let single = unsafe { CreateMutexW(None, false, SINGLE_INSTANCE)? };
-    let name_taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let guard = InstanceMutex(single);
-    // A name already taken is another start racing this one, or a squatter; `decide` tells which, and waits for a
-    // starting resident's window.
-    if name_taken
-        && matches!(
-            Claim::decide(SINGLE_INSTANCE, CLASS, log),
-            Claim::Running(..)
-        )
-    {
-        if show_now {
-            ensure!(
-                signal(WM_SHOW)?,
-                "Scout is starting, but its window did not become ready"
-            );
-        }
-        return Ok(None);
+/// Claims the single instance for a resident, for as long as this process (or the supervisor it becomes) runs. False
+/// when another Scout got there first, which `show_now` asks to show itself. A supervised child never calls this: its
+/// supervisor holds the claim for its whole life, so a start during a crash or recycle restart finds Scout running
+/// instead of starting a second copy.
+pub fn claim_single(show_now: bool) -> Result<bool> {
+    match Claim::take(SINGLE_INSTANCE, CLASS, log)? {
+        Claim::Become => return Ok(true),
+        Claim::Running(..) if show_now => ensure!(signal(WM_SHOW)?, NEVER_READY),
+        Claim::Starting if show_now => bail!(NEVER_READY),
+        Claim::Running(..) | Claim::Starting => {}
     }
-    Ok(Some(guard))
+    Ok(false)
 }
 
 /// What a resident is started as.

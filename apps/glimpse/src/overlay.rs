@@ -231,7 +231,7 @@ fn place_loupe(o: &mut Overlay) -> Loupe {
         o.loupe_size,
         &mut o.loupe_sides,
         &mut o.loupe_slide,
-        same_monitor && crate::card::animations_enabled(),
+        same_monitor && sill::motion::animations_enabled(),
     )
 }
 

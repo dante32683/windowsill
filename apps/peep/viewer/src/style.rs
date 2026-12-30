@@ -429,6 +429,9 @@ pub const TABLE_CELL_PAD_Y: f32 = 6.0;
 pub const LIST_ITEM_GAP: f32 = 4.0;
 pub const TASK_CHECK_SIZE: f32 = 14.0;
 pub const MARKDOWN_IMAGE_MAX_H: f32 = 720.0;
+/// The place an image holds, across the column, while its file is still being fetched and its size isn't known: less
+/// than most photos and more than most badges, so either moves the text below it by little. Chosen, not measured.
+pub const MARKDOWN_IMAGE_UNREAD_H: f32 = 160.0;
 pub const TABLE_MIN_COLUMN_W: f32 = 48.0;
 /// Existing natural-width measurement room for Markdown table cells before fitting the columns.
 pub const TABLE_MEASURE_W: f32 = 10_000.0;

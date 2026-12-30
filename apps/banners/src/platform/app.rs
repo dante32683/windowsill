@@ -13,7 +13,7 @@ use super::{
     watcher::Watcher,
 };
 use banners::{
-    engine::{BannerEngine, Card, EngineOptions, hold_tray},
+    engine::{BannerEngine, Card, EngineOptions, Own, hold_tray, open_failed},
     lease::{BannerLease, JsonLeaseJournal},
     notices::{self, GroupKey, Notice},
     rules::{AppMode, AppRule, RuleBook, SeenApp, SeenApps},
@@ -464,7 +464,7 @@ impl App {
                         if !self.host.has_frame_problem() {
                             self.presentation_problem = None;
                         }
-                        self.activate_pending(now, true);
+                        self.activate_pending(now, true)?;
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -524,9 +524,7 @@ impl App {
                 Ok(source) => self.source = Some(source),
                 Err(e) => {
                     log(&format!("notification reader: {e}"));
-                    self.source_problem = Some(
-                        "Couldn't start reading notifications. Restart Banners to try again".into(),
-                    );
+                    self.source_problem = Some(super::listener::READ_FAILED.into());
                     self.source_failed = true;
                     // What a crashed run left silenced: no card will come for it now.
                     self.release_native();

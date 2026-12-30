@@ -16,9 +16,9 @@ use sill::single::Claim;
 use std::{ffi::OsString, os::windows::ffi::OsStrExt, path::PathBuf};
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, WPARAM},
         System::DataExchange::COPYDATASTRUCT,
-        System::{Ole::OleInitialize, Threading::CreateMutexW},
+        System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::{
@@ -34,9 +34,15 @@ const OPEN_TIMEOUT_MS: u32 = 5_000;
 
 const SINGLE_INSTANCE: PCWSTR = w!("Local\\PeepSingleInstance");
 
-/// What a start does when a copy is already running (`host` is its verified window): `quit` closes it, anything
-/// else does nothing.
-fn signal_quit(command: &OsString, host: HWND) -> Result<()> {
+/// Whether another copy has this start covered: `quit` closes a running one, anything else asks nothing. A `quit`
+/// for one still starting, with no window to ask, exits 1 (`Claim::decide` logged why).
+fn covered_by(claim: Claim, command: &OsString) -> Result<bool> {
+    let host = match claim {
+        Claim::Become => return Ok(false),
+        Claim::Starting if command == "quit" => std::process::exit(1),
+        Claim::Starting => return Ok(true),
+        Claim::Running(host, _) => host,
+    };
     // SAFETY: a plain call on another process's window.
     unsafe {
         if command == "quit"
@@ -46,7 +52,7 @@ fn signal_quit(command: &OsString, host: HWND) -> Result<()> {
             return Err(error);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn path_argument(argument: Option<OsString>) -> Option<PathBuf> {
@@ -147,12 +153,11 @@ fn main() -> Result<()> {
         // The resident path (a start or `quit`); `view`, `open`, and the startup commands returned above. The
         // supervisor's child skips the probe and the mutex: its supervisor holds the mutex for its whole life, so a
         // start during a crash or recycle restart finds Peep running instead of starting a second copy.
-        let mut _single = None;
         if !sill::supervise::supervised() {
             // The probe for a running copy comes before the hand-off so the front copy never starts a resident just
             // to quit one.
-            if let Claim::Running(host, _) = Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log) {
-                return signal_quit(&command, host);
+            if covered_by(Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log), &command)? {
+                return Ok(());
             }
             if command == "quit" {
                 return Ok(());
@@ -161,12 +166,8 @@ fn main() -> Result<()> {
                 std::process::exit(code);
             }
             // Still the guard for two starts racing past the probe. Held here, before the supervisor starts.
-            _single = Some(CreateMutexW(None, false, SINGLE_INSTANCE)?);
-            // A name already taken is another start racing this one, or a squatter; `decide` tells which.
-            if GetLastError() == ERROR_ALREADY_EXISTS
-                && let Claim::Running(host, _) = Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log)
-            {
-                return signal_quit(&command, host);
+            if covered_by(Claim::take(SINGLE_INSTANCE, app::HOST_CLASS, app::log)?, &command)? {
+                return Ok(());
             }
         }
         if let sill::supervise::Role::Supervisor(code) = sill::supervise::run("Peep", app::log) {

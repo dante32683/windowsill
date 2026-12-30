@@ -20,10 +20,7 @@ use std::time::{Duration, Instant};
 use windows::{
     Foundation::TimeSpan,
     UI::Composition::{CompositionEasingFunction, Compositor},
-    Win32::{
-        Foundation::RECT,
-        UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW},
-    },
+    Win32::Foundation::RECT,
     core::{HSTRING, Interface, Result},
 };
 use windows_numerics::{Vector2, Vector3};
@@ -140,16 +137,6 @@ impl Running {
         let time = now.saturating_duration_since(self.began).as_secs_f32() / self.duration.as_secs_f32();
         self.from.toward(self.to, eased(motion::CARD_EASE, time))
     }
-}
-
-/// Windows' "Animation effects" setting. Defaults to on if the query fails.
-pub fn animations_enabled() -> bool {
-    let mut on = windows::core::BOOL(1);
-    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to this stack variable.
-    let read = unsafe {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&raw mut on as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
-    };
-    read.is_err() || on.as_bool()
 }
 
 const REST: Pose = Pose { dx: 0.0, dy: 0.0, sx: 1.0, sy: 1.0 };

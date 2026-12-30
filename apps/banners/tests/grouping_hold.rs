@@ -526,7 +526,7 @@ fn an_app_the_user_excluded_never_pauses_and_the_paused_card_itself_does_not_cou
     }
     assert!(e.holds().is_empty());
     assert!(hold(&mut e, "claude", 10000, None));
-    let pause = single_matching(&e, |c| c.resumes.is_some()).id;
+    let pause = single_matching(&e, |c| c.own.is_some()).id;
     assert!(!e.dismiss_by_gesture(pause, None, 11000, true));
     assert_eq!(1, e.holds().len());
 }
@@ -536,11 +536,11 @@ fn a_hold_shows_one_small_paused_card_and_holds_new_notices_without_touching_oth
     e.arrive(n("vesktop", Some("Ana"), 0), FIVE, 0);
     e.arrive(n("claude", None, 0), FIVE, 0);
     hold(&mut e, "vesktop", 20000, None);
-    let bystander = single_matching(&e, |c| c.app_id() == "claude" && c.resumes.is_none()).id;
-    let pause = single_matching(&e, |c| c.resumes.is_some());
+    let bystander = single_matching(&e, |c| c.app_id() == "claude" && c.own.is_none()).id;
+    let pause = single_matching(&e, |c| c.own.is_some());
     assert_eq!("vesktop paused for 60 seconds", pause.latest().title);
     assert_eq!(Some(20500 + HOLD_NOTICE_LIFETIME), pause.expires_at);
-    assert_eq!(Some(GroupKey::new("vesktop", None)), pause.resumes);
+    assert_eq!(Some(Own::Pause(GroupKey::new("vesktop", None))), pause.own);
     let shown = e.cards.len();
     assert!(e.arrive(n("vesktop", Some("Ana"), 21000), FIVE, 21000));
     assert!(e.arrive(n("claude", None, 21000), FIVE, 21000));
@@ -548,7 +548,7 @@ fn a_hold_shows_one_small_paused_card_and_holds_new_notices_without_touching_oth
     assert!(
         !e.cards
             .iter()
-            .filter(|c| c.resumes.is_none())
+            .filter(|c| c.own.is_none())
             .flat_map(|c| &c.items)
             .any(|n| n.app_id == "vesktop" && n.created == 21000)
     );
@@ -560,7 +560,53 @@ fn a_hold_shows_one_small_paused_card_and_holds_new_notices_without_touching_oth
             .any(|c| c.app_id() == "claude" && c.items.iter().any(|n| n.created == 21000))
     );
     e.tick(24000);
-    assert!(!e.cards.iter().any(|c| c.resumes.is_some()));
+    assert!(!e.cards.iter().any(|c| c.own.is_some()));
+}
+/// Clicks the one card of `app`, as `activate_card` does, and reports that its app couldn't be opened.
+fn fail_to_open(e: &mut BannerEngine, app: &str, at: i64) {
+    let card = single_matching(e, |c| c.app_id() == app && c.own.is_none()).clone();
+    e.dismiss(card.id);
+    e.not_opened(&card, at);
+}
+#[test]
+fn a_click_that_could_not_open_the_app_leaves_a_card_saying_so() {
+    let mut e = BannerEngine::default();
+    show(&mut e, "vesktop", 0, None);
+    fail_to_open(&mut e, "vesktop", 1000);
+    let card = single(&e).clone();
+    assert_eq!(Some(Own::NotOpened), card.own);
+    assert_eq!("Couldn't open vesktop", card.latest().title);
+    assert_eq!("See Notification Center", card.latest().body);
+    assert_eq!(Some(1000 + FIVE), card.expires_at);
+    // The app's next notification gets a card of its own, and swiping this one away never counts toward a hold.
+    show(&mut e, "vesktop", 2000, None);
+    assert_eq!(2, e.cards.len());
+    for _ in 0..4 {
+        assert!(!e.dismiss_by_gesture(card.id, None, 2100, true));
+    }
+    assert!(e.holds().is_empty());
+}
+#[test]
+fn a_second_failed_click_replaces_the_first_ones_card() {
+    let mut e = BannerEngine::default();
+    for at in [0, 1000] {
+        show(&mut e, "vesktop", at, None);
+        fail_to_open(&mut e, "vesktop", at + 500);
+    }
+    assert_eq!(Some(1500 + FIVE), single(&e).expires_at);
+}
+#[test]
+fn a_failed_open_waits_for_the_pointer_and_is_not_kept_while_away() {
+    let mut e = BannerEngine::default();
+    show(&mut e, "vesktop", 0, None);
+    e.set_hover(true, 100);
+    fail_to_open(&mut e, "vesktop", 200);
+    assert!(e.cards.is_empty());
+    e.set_hover(false, 300);
+    assert_eq!(Some(Own::NotOpened), single(&e).own);
+    e.set_away(true, 400);
+    e.set_away(false, 500);
+    assert!(e.cards.is_empty());
 }
 #[test]
 fn the_hold_is_fixed_arrivals_do_not_extend_it_and_it_ends_exactly_on_time() {
@@ -576,7 +622,7 @@ fn the_hold_is_fixed_arrivals_do_not_extend_it_and_it_ends_exactly_on_time() {
     assert!(
         !e.cards
             .iter()
-            .any(|c| c.resumes.is_none() && c.app_id() == "vesktop" && c.count() > 1)
+            .any(|c| c.own.is_none() && c.app_id() == "vesktop" && c.count() > 1)
     );
     e.tick(until);
     assert!(e.holds().is_empty());
@@ -624,7 +670,7 @@ fn resuming_early_releases_at_once_takes_down_the_paused_card_and_works_only_onc
     let key = GroupKey::new("vesktop", None);
     assert!(e.resume(&key, 7000));
     assert!(e.holds().is_empty());
-    assert!(!e.cards.iter().any(|c| c.resumes.is_some()));
+    assert!(!e.cards.iter().any(|c| c.own.is_some()));
     let summary = app_card(&e, "vesktop");
     assert_eq!(2, summary.count());
     assert_eq!(Some(7000 + FIVE), summary.expires_at);
@@ -682,9 +728,9 @@ fn starting_a_hold_under_the_pointer_queues_the_paused_card_until_it_leaves() {
     e.dismiss_by_gesture(ids[1], None, 1200, true);
     assert!(e.dismiss_by_gesture(ids[2], None, 1300, true));
     assert_eq!(1, e.holds().len());
-    assert!(!e.cards.iter().any(|c| c.resumes.is_some()));
+    assert!(!e.cards.iter().any(|c| c.own.is_some()));
     e.set_hover(false, 2000);
-    let pauses: Vec<_> = e.cards.iter().filter(|c| c.resumes.is_some()).collect();
+    let pauses: Vec<_> = e.cards.iter().filter(|c| c.own.is_some()).collect();
     assert_eq!(1, pauses.len());
     assert_eq!(
         hold_card(pauses[0].app_name(), HOLD_DURATION),
@@ -707,7 +753,7 @@ fn away_keeps_the_hold_drops_the_paused_card_and_releases_once_after_the_return(
     let mut e = BannerEngine::default();
     hold(&mut e, "vesktop", 0, None);
     e.set_away(true, 2000);
-    assert!(!e.cards.iter().any(|c| c.resumes.is_some()));
+    assert!(!e.cards.iter().any(|c| c.own.is_some()));
     e.arrive(n("vesktop", Some("Ana"), 10000), FIVE, 10000);
     e.arrive(n("claude", None, 10000), FIVE, 10000);
     assert_eq!(1, e.holds()[0].waiting);
@@ -809,7 +855,7 @@ fn a_third_gesture_during_a_hold_neither_restarts_nor_extends_it_and_counting_st
     let ids: Vec<_> = e
         .cards
         .iter()
-        .filter(|c| c.resumes.is_none())
+        .filter(|c| c.own.is_none())
         .map(|c| c.id)
         .collect();
     assert!(!e.dismiss_by_gesture(ids[0], None, 1000, true));
@@ -831,7 +877,7 @@ fn a_third_gesture_during_a_hold_neither_restarts_nor_extends_it_and_counting_st
     let fresh: Vec<_> = e
         .cards
         .iter()
-        .filter(|c| c.app_id() == "vesktop" && c.resumes.is_none())
+        .filter(|c| c.app_id() == "vesktop" && c.own.is_none())
         .map(|c| c.id)
         .collect();
     assert!(!e.dismiss_by_gesture(fresh[0], None, 71000, true));

@@ -248,7 +248,7 @@ fn convert_all(job: &Job, started: impl Fn(usize)) -> Result<Vec<PathBuf>, Failu
     let mut outputs = Vec::new();
     for (index, input) in job.inputs.iter().enumerate() {
         started(index + 1);
-        let subject = if job.image_stamp.is_some() { "this image".to_owned() } else { file_name(input) };
+        let file = job.image_stamp.is_none().then(|| file_name(input));
         let step = (|| -> anyhow::Result<PathBuf> {
             let (target, preset) = match job.target {
                 Target::Format(format) => (format, Preset::Normal),
@@ -270,7 +270,9 @@ fn convert_all(job: &Job, started: impl Fn(usize)) -> Result<Vec<PathBuf>, Failu
             Ok(output) => outputs.push(output),
             Err(_) if job.cancellation.is_canceled() => return Err(Failure::Canceled),
             Err(error) if error.chain().any(|cause| cause.is::<Canceled>()) => return Err(Failure::Canceled),
-            Err(error) => return Err(Failure::Failed { notice: notice_for(&error, &subject), detail: format!("{error:#}") }),
+            Err(error) => {
+                return Err(Failure::Failed { notice: notice_for(&error, file.as_deref()), detail: format!("{error:#}") });
+            }
         }
     }
     Ok(outputs)
@@ -280,19 +282,26 @@ fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(|| "this file".to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
-/// The footer text for a failed conversion of `subject` ("clip.mov" or "this image"); the full error goes to the log.
-pub fn notice_for(error: &anyhow::Error, subject: &str) -> String {
+/// The footer text for a failed conversion of `file`, or of a copied image when there is none; the full error goes to
+/// the log. The reason comes before the name, since the footer is one line and a long name would cut off what follows.
+pub fn notice_for(error: &anyhow::Error, file: Option<&str>) -> String {
     let said = format!("{error:#}");
     let reason = if error.chain().any(|c| c.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound)) {
-        "It is missing."
+        match file {
+            Some(_) => "This file is missing",
+            None => "It is missing",
+        }
     } else if (said.contains("ffmpeg") || said.contains("ffprobe")) && said.contains("not found") {
-        "ffmpeg isn't installed."
+        "ffmpeg isn't installed"
     } else if said.contains("libheif not found") {
-        "HEIC and AVIF support isn't installed."
+        "HEIC and AVIF support isn't installed"
     } else {
-        ""
+        return format!("Couldn't convert {}.", file.unwrap_or("this image"));
     };
-    format!("Couldn't convert {subject}. {reason}").trim_end().to_owned()
+    match file {
+        Some(file) => format!("Couldn't convert. {reason} ({file})."),
+        None => format!("Couldn't convert this image. {reason}."),
+    }
 }
 
 /// The footer text while converting: just "Converting" for one input, else the position in the batch.
@@ -473,12 +482,17 @@ mod tests {
     #[test]
     fn notices_are_short_and_say_why() {
         let missing = anyhow::Error::from(io::Error::from(io::ErrorKind::NotFound)).context("opening");
-        assert_eq!(notice_for(&missing, "clip.mov"), "Couldn't convert clip.mov. It is missing.");
+        assert_eq!(notice_for(&missing, Some("clip.mov")), "Couldn't convert. This file is missing (clip.mov).");
+        assert_eq!(notice_for(&missing, None), "Couldn't convert this image. It is missing.");
         let no_ffmpeg = anyhow::anyhow!("ffmpeg.exe not found beside Flip, on PATH, or in the WinGet Gyan install");
-        assert_eq!(notice_for(&no_ffmpeg, "clip.mov"), "Couldn't convert clip.mov. ffmpeg isn't installed.");
+        assert_eq!(notice_for(&no_ffmpeg, Some("clip.mov")), "Couldn't convert. ffmpeg isn't installed (clip.mov).");
         let no_ffprobe = anyhow::anyhow!("ffprobe.exe not found beside Flip, on PATH, or in the WinGet Gyan install");
-        assert_eq!(notice_for(&no_ffprobe, "clip.mov"), "Couldn't convert clip.mov. ffmpeg isn't installed.");
-        assert_eq!(notice_for(&anyhow::anyhow!("boom"), "this image"), "Couldn't convert this image.");
+        assert_eq!(notice_for(&no_ffprobe, Some("clip.mov")), "Couldn't convert. ffmpeg isn't installed (clip.mov).");
+        // However long the name, the reason is in the part the footer shows.
+        let long = notice_for(&no_ffmpeg, Some(&"x".repeat(200)));
+        assert!(long.starts_with("Couldn't convert. ffmpeg isn't installed"), "{long}");
+        assert_eq!(notice_for(&anyhow::anyhow!("boom"), None), "Couldn't convert this image.");
+        assert_eq!(notice_for(&anyhow::anyhow!("boom"), Some("clip.mov")), "Couldn't convert clip.mov.");
         assert_eq!(converting_notice(1, 1), "Converting");
         assert_eq!(converting_notice(2, 5), "Converting 2 of 5");
     }
@@ -569,7 +583,9 @@ mod tests {
         let jpg = Target::Format(Format::Jpg);
         let failed = run(&job(vec![good.clone(), missing], jpg, folder.clone(), None), |_| {});
         match failed {
-            Err(Failure::Failed { notice, .. }) => assert_eq!(notice, "Couldn't convert gone.png. It is missing."),
+            Err(Failure::Failed { notice, .. }) => {
+                assert_eq!(notice, "Couldn't convert. This file is missing (gone.png).")
+            }
             other => panic!("{other:?}"),
         }
         assert!(!folder.exists());

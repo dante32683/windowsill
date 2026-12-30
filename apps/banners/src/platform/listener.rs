@@ -16,11 +16,11 @@ use windows::{
         UserNotificationChangedKind,
     },
     Win32::{
-        Foundation::{E_FAIL, HWND, LPARAM, WPARAM},
+        Foundation::{E_ACCESSDENIED, E_FAIL, HWND, LPARAM, WPARAM},
         System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
         UI::WindowsAndMessaging::PostMessageW,
     },
-    core::Result,
+    core::{Error, Result},
 };
 
 pub enum Event {
@@ -30,8 +30,45 @@ pub enum Event {
     Problem(String),
 }
 pub use super::messages::controller::LISTENER as MESSAGE;
+/// The tray's line for a reader that failed for a reason the user can't fix.
+pub const READ_FAILED: &str = "Couldn't read notifications. Restart Banners to try again";
+/// Why the reader stopped.
+#[derive(Debug)]
+enum Failure {
+    /// Notification access is off for Banners, the one cause the user can fix in Settings.
+    Denied,
+    Other(Error),
+}
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        if error.code() == E_ACCESSDENIED {
+            Self::Denied
+        } else {
+            Self::Other(error)
+        }
+    }
+}
+impl Failure {
+    /// The tray's line. The error itself goes to the log only.
+    fn line(&self) -> &'static str {
+        match self {
+            Self::Denied => {
+                "Couldn't read notifications. Allow Banners in notification privacy settings, then restart Banners"
+            }
+            Self::Other(_) => READ_FAILED,
+        }
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied => f.write_str("notification access is off"),
+            Self::Other(error) => write!(f, "{error}"),
+        }
+    }
+}
 enum Change {
-    Access(std::result::Result<(), String>),
+    Access(std::result::Result<(), Failure>),
     Id(u32, bool),
     Snapshot(u32, UserNotification),
     /// Windows wrote its toast store (`toast_store::folder`).
@@ -100,24 +137,18 @@ impl Source {
             Ok(operation) => {
                 let answer = tx.clone();
                 if let Err(error) = operation.when(move |result| {
-                    let result = result.map_err(|e| e.to_string()).and_then(|status| {
-                        if status == UserNotificationListenerAccessStatus::Allowed {
-                            Ok(())
-                        } else {
-                            Err("Allow Banners in Settings > Privacy > Notifications".into())
-                        }
-                    });
+                    let result = result.map_err(Failure::from).and_then(access);
                     // These sends fail only after the reader ended (Quit), when nobody
                     // waits for the access answer anymore.
                     let _ = answer.send(Change::Access(result));
                 }) {
-                    let _ = tx.send(Change::Access(Err(error.to_string())));
+                    let _ = tx.send(Change::Access(Err(error.into())));
                 }
                 Some(operation)
             }
             Err(error) => {
                 // The reader hasn't started yet and owns the receiver, so this can't fail.
-                let _ = tx.send(Change::Access(Err(error.to_string())));
+                let _ = tx.send(Change::Access(Err(error.into())));
                 None
             }
         };
@@ -143,14 +174,9 @@ impl Source {
                     // A failure surfaces on the first WinRT call in `read`, which reports it.
                     let _ = RoInitialize(RO_INIT_MULTITHREADED);
                 }
-                if let Err(e) = read(tx, rx, &emit) {
-                    log(&format!("listener: {e}"));
-                    let reason = if e.code() == windows::Win32::Foundation::E_ACCESSDENIED {
-                        "Couldn't read notifications. Allow Banners in notification privacy settings, then restart Banners"
-                    } else {
-                        "Couldn't read notifications. Restart Banners to try again"
-                    };
-                    emit(Event::Problem(reason.into()));
+                if let Err(failure) = read(tx, rx, &emit) {
+                    log(&format!("notification reader: {failure}"));
+                    emit(Event::Problem(failure.line().into()));
                     emit(Event::Ready(false));
                 }
             })
@@ -163,16 +189,23 @@ impl Source {
     }
 }
 
-fn read(tx: mpsc::Sender<Change>, rx: mpsc::Receiver<Change>, emit: &impl Fn(Event)) -> Result<()> {
+fn access(status: UserNotificationListenerAccessStatus) -> std::result::Result<(), Failure> {
+    if status == UserNotificationListenerAccessStatus::Allowed {
+        Ok(())
+    } else {
+        Err(Failure::Denied)
+    }
+}
+
+fn read(
+    tx: mpsc::Sender<Change>,
+    rx: mpsc::Receiver<Change>,
+    emit: &impl Fn(Event),
+) -> std::result::Result<(), Failure> {
     loop {
         match rx.recv() {
             Ok(Change::Access(Ok(()))) => break,
-            Ok(Change::Access(Err(message))) => {
-                return Err(windows::core::Error::new(
-                    windows::Win32::Foundation::E_ACCESSDENIED,
-                    message,
-                ));
-            }
+            Ok(Change::Access(Err(failure))) => return Err(failure),
             Ok(Change::Stop) | Err(_) => return Ok(()),
             _ => {}
         }
@@ -261,8 +294,8 @@ fn read(tx: mpsc::Sender<Change>, rx: mpsc::Receiver<Change>, emit: &impl Fn(Eve
                 // An unreadable store falls back to the snapshot.
                 let matters = super::toast_store::toast_ids()
                     .is_none_or(|ids| guard.lock().unwrap().snapshot_matters(&ids));
-                if matters
-                    && let Ok(mut all) = listener
+                let snapshot = matters.then(|| {
+                    listener
                         .GetNotificationsAsync(NotificationKinds::Toast)
                         .and_then(|a| a.join())
                         .and_then(|current| {
@@ -271,7 +304,19 @@ fn read(tx: mpsc::Sender<Change>, rx: mpsc::Receiver<Change>, emit: &impl Fn(Eve
                                 .map(|n| n.Id().map(|id| (id, n)))
                                 .collect::<Result<Vec<_>>>()
                         })
-                {
+                });
+                if let Some(Err(error)) = &snapshot {
+                    log(&format!("notification reader, poll: {error}"));
+                    // Access taken away while Banners runs: no card can come anymore, so the reader ends, which
+                    // gives the apps their own banners back. Any other failure may pass by the next poll.
+                    if listener
+                        .GetAccessStatus()
+                        .is_ok_and(|status| status == UserNotificationListenerAccessStatus::Denied)
+                    {
+                        return Err(Failure::Denied);
+                    }
+                }
+                if let Some(Ok(mut all)) = snapshot {
                     let ids: HashSet<_> = all.iter().map(|(id, _)| *id).collect();
                     for id in before.difference(&ids) {
                         guard.lock().unwrap().gone.insert(*id);
@@ -460,6 +505,30 @@ fn notifier_of(id: u32, created: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_denied_access_sends_you_to_the_privacy_settings() {
+        assert!(access(UserNotificationListenerAccessStatus::Allowed).is_ok());
+        for status in [
+            UserNotificationListenerAccessStatus::Denied,
+            UserNotificationListenerAccessStatus::Unspecified,
+        ] {
+            assert!(matches!(access(status), Err(Failure::Denied)));
+        }
+        assert!(matches!(
+            Failure::from(Error::from(E_ACCESSDENIED)),
+            Failure::Denied
+        ));
+        assert!(Failure::Denied.line().contains("privacy settings"));
+        let other = Failure::from(Error::new(E_FAIL, "Reader went away"));
+        assert_eq!(other.line(), READ_FAILED);
+        // The code and Windows' own text are for the log.
+        assert!(other.to_string().contains("0x80004005"), "{other}");
+        for line in [Failure::Denied.line(), READ_FAILED] {
+            assert!(line.starts_with("Couldn't read notifications. "));
+            assert!(!line.contains("0x"));
+        }
+    }
 
     #[test]
     fn arrival_is_rejected_after_a_removal_during_slow_reads() {

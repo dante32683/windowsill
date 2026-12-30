@@ -38,6 +38,7 @@ mod editor;
 mod event_loop;
 mod flyout;
 mod live_recording;
+mod play;
 
 use clipboard::{Copied, CopyJob};
 use event_loop::run_loop;
@@ -59,6 +60,7 @@ const WM_WRITTEN: u32 = WM_APP + 5;
 const WM_RECORDED: u32 = WM_APP + 6;
 const WM_SAVED: u32 = WM_APP + 7;
 const WM_COPIED: u32 = WM_APP + 8;
+const WM_PLAYED: u32 = WM_APP + 9;
 pub const HOST_CLASS: PCWSTR = w!("GlimpseHost");
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -83,6 +85,7 @@ pub enum Event {
     CardDrag,
     OcrDone(u64, std::result::Result<String, String>),
     EditorReady(u64, bool),
+    Played(Box<play::Played>),
     /// A capture's clipboard and private copy are done (the first result).
     Written(Box<output::Written>),
     /// A capture's WebP is saved or failed (the second result).
@@ -144,6 +147,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             push(Event::OcrDone(done.0, done.1));
         }
         WM_EDITOR_READY => push(Event::EditorReady(wparam.0 as u64, lparam.0 != 0)),
+        WM_PLAYED => push(Event::Played(unsafe { Box::from_raw(lparam.0 as *mut play::Played) })),
         WM_WRITTEN => push(Event::Written(unsafe { Box::from_raw(lparam.0 as *mut output::Written) })),
         WM_COPIED => push(Event::Copied(unsafe { Box::from_raw(lparam.0 as *mut Copied) })),
         WM_SAVED => push(Event::Saved(unsafe { Box::from_raw(lparam.0 as *mut output::Saved) })),
@@ -709,15 +713,7 @@ impl App {
         }
         let hit = card.hit(x, y);
         match hit {
-            Hit::Body if self.video => {
-                if let Some(path) = &self.last_temp {
-                    // Started by Explorer so the player doesn't inherit Glimpse's admin rights.
-                    sill::launch::open(path, tray::launch_failed(self.host, "Couldn't open this recording"));
-                    if let Some(card) = &mut self.card {
-                        card.dismiss();
-                    }
-                }
-            }
+            Hit::Body if self.video => self.play_recording(),
             Hit::Body | Hit::CopyText if self.saving && self.last_temp.is_none() => {
                 self.deferred.push(Event::CardClick(sx, sy, x, y));
             }
@@ -764,7 +760,7 @@ impl App {
                 Ok(())
             }
             Event::EditorReady(id, ready) => {
-                if outcome::editor_is_current(self.opening, id, self.capture_id) {
+                if outcome::open_is_current(self.opening, id, self.capture_id) {
                     self.opening = None;
                     if let Some(card) = &mut self.card {
                         card.set_opening(false);
@@ -781,6 +777,10 @@ impl App {
                         }
                     }
                 }
+                Ok(())
+            }
+            Event::Played(done) => {
+                self.played(*done);
                 Ok(())
             }
             Event::CardClick(..) | Event::CardDrag if self.writing => {

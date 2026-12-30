@@ -28,11 +28,11 @@ fn live_and_pause_control_cards_have_no_age_but_released_holds_do() {
         assert_eq!(e.cards[0].time_sample, None);
         e.dismiss_by_gesture(e.cards[0].id, None, now + 1, true);
     }
-    assert!(e.cards[0].resumes.is_some());
+    assert!(e.cards[0].own.is_some());
     assert_eq!(e.cards[0].time_sample, None);
     e.arrive(notice(4, 1000), LONG_LIFE, 1000);
     e.resume(&GroupKey::new("app", None), 2000);
-    let card = e.cards.iter().find(|c| c.resumes.is_none()).unwrap();
+    let card = e.cards.iter().find(|c| c.own.is_none()).unwrap();
     assert_eq!(card.time_sample, Some(2000));
     assert_eq!(card.featured().created, 1000);
 }

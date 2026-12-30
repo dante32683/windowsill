@@ -9,6 +9,7 @@ use crate::{
     scrollbar::Scrollbar,
     style::{self, BLOCK_GAP, HEADING_SIZES},
     text::{Hint, Hl, Lines, Syntaxes, decode, normalize, warm},
+    travel::Travel,
 };
 use pulldown_cmark::Alignment;
 use std::{
@@ -21,10 +22,9 @@ use std::{
 use windows::{
     Win32::Graphics::{
         Direct2D::{
-            Common::{D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
-            D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext,
-            ID2D1SolidColorBrush,
+            Common::{D2D_RECT_F, D2D1_COLOR_F},
+            D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+            ID2D1DeviceContext, ID2D1SolidColorBrush,
         },
         DirectWrite::{
             DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -32,10 +32,9 @@ use windows::{
             DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
             DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
         },
-        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-        Imaging::{IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapInterpolationModeHighQualityCubic},
+        Imaging::IWICImagingFactory,
     },
-    core::{HSTRING, Interface, Result, w},
+    core::{HSTRING, Result, w},
 };
 use windows_numerics::Vector2;
 
@@ -48,22 +47,15 @@ use style::{
 // Existing per-block highlighting limits keep long fenced code readable without parsing every line.
 const CODE_HL_LINES: usize = 400;
 const CODE_HL_BUDGET: Duration = Duration::from_secs(5);
-// Keep embedded resources below one modest photo collection, even in a 4 MiB document.
-const IMAGE_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
-const IMAGE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
-// Bound scaled output, not source dimensions; WIC scales before allocating the bitmap.
-const IMAGE_MAX_PIXELS: u64 = 16 * 1024 * 1024;
-// Existing per-document resource cap, independent of the source and bitmap byte budgets.
-const IMAGE_MAX_COUNT: usize = 32;
-// DXGI_FORMAT_B8G8R8A8_UNORM stores four one-byte channels.
-const BGRA_BYTES_PER_PIXEL: u64 = 4;
-
 mod find;
 mod layout;
 mod parse;
+mod pictures;
+mod size_read;
 mod tex;
-use layout::{Build, Kind, Laid, advance, estimated_height, evict_offscreen, gap_before, image_bitmap, image_size, load_once};
+use layout::{Build, Kind, Laid, advance, estimated_height, gap_before};
 use parse::{BOLD, Block, CODE, ITALIC, Inline, LINK, MATH, STRIKE, code_lang, code_samples, parse};
+use pictures::{Look, Pictures, Refused, wanted};
 
 /// One visible explanation even when both the byte cap and a layout budget cut the document.
 fn document(src: &str, byte_cut: bool) -> Vec<Block> {
@@ -89,6 +81,14 @@ fn ensure_layout<T>(cache: &mut Option<(f32, Result<T>)>, width: f32, build: imp
     cache.as_ref().expect("layout attempted").1.as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
+/// Pixels per DIP of `dc`.
+fn scale_of(dc: &ID2D1DeviceContext) -> f32 {
+    let (mut dpi, mut _y) = (style::DIPS_PER_INCH, style::DIPS_PER_INCH);
+    // SAFETY: the call writes into the two locals.
+    unsafe { dc.GetDpi(&mut dpi, &mut _y) };
+    dpi / style::DIPS_PER_INCH
+}
+
 // ---- the viewer ----
 
 pub struct Markdown {
@@ -105,8 +105,10 @@ pub struct Markdown {
     syn: Option<Arc<Syntaxes>>,
     // Cache failures too: a redraw must not retry a broken layout or use its partial items.
     laid: RefCell<Option<(f32, Result<Laid>)>>,
+    pictures: RefCell<Pictures>,
     top: f32,
     glide: crate::wheel::Glide,
+    travel: Travel,
     bar: Scrollbar,
     brushes: HashMap<u32, ID2D1SolidColorBrush>,
     drawn_once: bool,
@@ -150,8 +152,10 @@ impl Markdown {
             arrived: RefCell::new(None),
             syn: None,
             laid: RefCell::new(None),
+            pictures: RefCell::default(),
             top: 0.0,
             glide: crate::wheel::Glide::default(),
+            travel: Travel::new(),
             bar: Scrollbar::default(),
             brushes: HashMap::new(),
             drawn_once: false,
@@ -183,14 +187,14 @@ impl Markdown {
             Ok(laid) => laid,
             Err(error) => return Err(error.clone()),
         };
+        let mut pictures = self.pictures.borrow_mut();
         let mut b = Build {
             dw: &self.dw,
             wic: &self.wic,
             syn: self.syn.as_ref(),
             dir: &self.dir,
-            images: std::mem::take(&mut laid.images),
+            pictures: &mut pictures,
             items: std::mem::take(&mut laid.items),
-            image_source_bytes: laid.image_source_bytes,
             piece: 0,
         };
         let mut y = laid.height;
@@ -212,8 +216,6 @@ impl Markdown {
             Ok(()) => {
                 laid.height = y;
                 laid.items = b.items;
-                laid.images = b.images;
-                laid.image_source_bytes = b.image_source_bytes;
                 if laid.next == self.blocks.len() && !self.complete_noted.replace(true) {
                     let line = format!(
                         "markdown: all {} blocks laid out {:.0} ms after open",
@@ -265,6 +267,9 @@ impl Markdown {
         let max = (self.doc_h() - size.h).max(0.0);
         let top = top.clamp(0.0, max);
         let changed = (top - self.top).abs() > style::MARKDOWN_SCROLL_EPSILON;
+        if changed {
+            self.travel.step(top - self.top);
+        }
         self.top = top;
         if changed {
             self.bar.poke();
@@ -314,6 +319,13 @@ impl Content for Markdown {
                 style::TEXT_DIM,
             );
         }
+        let view = self.view(size);
+        // As far as the view goes in `LOOKAHEAD_S` at its speed now, or to where the wheel's glide will rest.
+        let glide = self.glide.target(self.top.into()) as f32 - self.top;
+        let ahead = (self.travel.speed().abs() * style::LOOKAHEAD_S).max(glide.abs());
+        let up = if glide == 0.0 { self.travel.up() } else { glide < 0.0 };
+        let reach = if up { (view.0 - ahead, view.1) } else { (view.0, view.1 + ahead) };
+        self.fetch(dc, size, reach, Some(up))?;
         self.draw_items(gfx, dc, size, crate::Span { top: self.top.into(), height: size.h })?;
         self.draw_fixed(gfx, dc, size)
     }
@@ -323,7 +335,10 @@ impl Content for Markdown {
         if self.loader.is_some() || self.arrived.borrow().is_some() {
             return None;
         }
-        self.glide.slide(self.top.into(), 0.0, 0.0)
+        let slide = self.glide.slide(self.top.into(), 0.0, 0.0)?;
+        // An image that lands mid-glide draws the page again.
+        let pictures = self.pictures.borrow();
+        Some(crate::Slide { revision: pictures.landed + u64::from(pictures.arrived()), ..slide })
     }
 
     fn draw_page(&mut self, gfx: &Gfx, dc: &ID2D1DeviceContext, size: Size, span: crate::Span) -> Result<bool> {
@@ -331,6 +346,8 @@ impl Content for Markdown {
         if self.extend(self.col_w(size.w), span.top as f32 + span.height, None).is_err() {
             return Ok(false);
         }
+        let top = span.top as f32 - self.pad();
+        self.fetch(dc, size, (top, top + span.height), None)?;
         self.draw_items(gfx, dc, size, span).map(|()| true)
     }
 
@@ -421,7 +438,7 @@ impl Content for Markdown {
         } else {
             None
         };
-        [load, self.bar.due(), self.glide.due()].into_iter().flatten().min()
+        [load, self.bar.due(), self.glide.due(), self.pictures.borrow().due()].into_iter().flatten().min()
     }
 
     fn take_log(&mut self) -> Vec<String> {
@@ -435,6 +452,7 @@ impl Markdown {
     /// document. False when the document couldn't be laid out.
     fn begin_frame(&mut self, size: Size) -> bool {
         self.poll();
+        self.place_sized_picture(size);
         if let Some(s) = self.arrived.borrow_mut().take() {
             self.loader = None;
             self.syn = Some(s);
@@ -459,6 +477,17 @@ impl Markdown {
         shown.is_ok()
     }
 
+    /// Gives an image its place once its size is in (`Pictures::take_size`). The view stays on what it shows.
+    fn place_sized_picture(&mut self, size: Size) {
+        let Some((picture, pixels)) = self.pictures.get_mut().take_size(self.notes.get_mut()) else { return };
+        let view_top = self.view(size).0;
+        if let Some((_, Ok(laid))) = self.laid.get_mut() {
+            let moved = laid.resize_picture(picture, pixels, view_top);
+            self.top += moved;
+            self.glide.shift(moved.into());
+        }
+    }
+
     /// What stays put over the page: the scroll thumb and the find box.
     fn draw_fixed(&mut self, gfx: &Gfx, dc: &ID2D1DeviceContext, size: Size) -> Result<()> {
         self.bar.draw(dc, rect(0.0, 0.0, size.w, size.h), size.h, self.doc_h(), self.top)?;
@@ -466,6 +495,20 @@ impl Markdown {
             Some(find) => find.bar.draw(gfx, dc, size),
             None => Ok(()),
         }
+    }
+
+    /// The part of the document in view, in the layout's own DIPs (below its top padding).
+    fn view(&self, size: Size) -> (f32, f32) {
+        (self.top - self.pad(), self.top - self.pad() + size.h)
+    }
+
+    /// Gets the images in view and those in `reach` (the layout's DIPs), and lets go of the rest (`Pictures::work`).
+    fn fetch(&mut self, dc: &ID2D1DeviceContext, size: Size, reach: (f32, f32), toward: Option<bool>) -> Result<()> {
+        let want = match self.laid.borrow().as_ref() {
+            Some((_, Ok(laid))) => wanted(&laid.items, self.view(size), reach, toward, scale_of(dc)),
+            _ => return Ok(()),
+        };
+        self.pictures.get_mut().work_first(dc, &want, self.notes.get_mut())
     }
 
     /// Draws the laid-out items inside `span` (the page, which scrolls), with the document `span.top` DIPs down at
@@ -476,33 +519,12 @@ impl Markdown {
         let ox = (size.w - (col_w + 2.0 * self.pad())) / 2.0 + self.pad();
         let oy = self.pad() - span_top;
         let (view_top, view_bottom) = (span_top - self.pad(), span_top - self.pad() + span.height);
-        let mut dpi = style::DIPS_PER_INCH;
-        let mut _y = style::DIPS_PER_INCH;
-        unsafe { dc.GetDpi(&mut dpi, &mut _y) };
-        let scale = dpi / style::DIPS_PER_INCH;
         let shift = |r: &D2D_RECT_F| rect(r.left + ox, r.top + oy, r.right + ox, r.bottom + oy);
 
         let mut laid_ref = self.laid.borrow_mut();
         let laid = laid_ref.as_mut().expect("laid out").1.as_mut().expect("successful layout");
-        let Laid { items, images, image_bytes, .. } = laid;
-        let mut visible_images = vec![false; images.len()];
-        for item in items.iter() {
-            if item.bottom >= view_top
-                && item.top <= view_bottom
-                && let Kind::Image { slot, .. } = item.kind
-            {
-                visible_images[slot] = true;
-            }
-        }
-        *image_bytes = 0;
-        for (slot, visible) in images.iter_mut().zip(visible_images) {
-            evict_offscreen(&mut slot.bitmap, visible);
-            if let Some(Ok(bitmap)) = &slot.bitmap {
-                let pixels = unsafe { bitmap.GetPixelSize() };
-                *image_bytes += u64::from(pixels.width) * u64::from(pixels.height) * BGRA_BYTES_PER_PIXEL;
-            }
-        }
-        for item in items.iter_mut() {
+        let pictures = self.pictures.borrow();
+        for item in laid.items.iter_mut() {
             if item.bottom < view_top || item.top > view_bottom {
                 continue;
             }
@@ -544,30 +566,27 @@ impl Markdown {
                         }
                     }
                 }
-                Kind::Image { slot, rect: r } => {
+                Kind::Image { picture, rect: r } => {
                     let r = shift(r);
-                    let px = (((r.right - r.left) * scale).ceil() as u32).max(1);
-                    let s = &mut images[*slot];
-                    // Lack of cache room is temporary, not a failed decode. Retry it after scrolling
-                    // evicts old images instead of permanently caching the budget rejection.
-                    let dimensions = image_size(s.width, s.height, px, IMAGE_CACHE_BYTES.saturating_sub(*image_bytes));
-                    let bitmap = if s.bitmap.is_none() && dimensions.is_none() {
-                        Err(windows::core::Error::empty())
-                    } else {
-                        load_once(&mut s.bitmap, || {
-                            let (w, h) = dimensions.expect("uncached image fits the budget");
-                            let bitmap = image_bitmap(&self.wic, dc, &s.frame, w, h)?;
-                            *image_bytes += u64::from(w) * u64::from(h) * BGRA_BYTES_PER_PIXEL;
-                            Ok(bitmap)
-                        })
-                    };
-                    match bitmap {
-                        Ok(bm) => unsafe {
-                            dc.DrawBitmap(bm, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None)
+                    let look = pictures.look(*picture);
+                    match look {
+                        // SAFETY: the bitmap belongs to this context's device, and `r` outlives the call.
+                        Look::Bitmap(bitmap) => unsafe {
+                            dc.DrawBitmap(bitmap, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None)
                         },
-                        Err(_) => {
+                        // SAFETY: a plain fill on the open drawing session.
+                        Look::Waiting => unsafe { dc.FillRectangle(&r, &gfx::brush(dc, style::RAISED)?) },
+                        Look::Fetching | Look::Failed(_) => {
+                            // SAFETY: a plain fill on the open drawing session.
+                            unsafe { dc.FillRectangle(&r, &gfx::brush(dc, style::RAISED)?) };
+                            let text = match look {
+                                Look::Failed(refused) => refused.label(),
+                                _ => crate::waiting::LOADING.to_owned(),
+                            };
                             let format = gfx.format(style::UI_FONT, style::SMALL_SIZE, DWRITE_FONT_WEIGHT_NORMAL)?;
-                            crate::draw_text(dc, "Couldn't load image", &format, r, style::TEXT_DIM)?;
+                            let (x, y) = (style::IMAGE_NOTE_PAD_X, style::IMAGE_NOTE_PAD_Y);
+                            let inside = rect(r.left + x, r.top + y, (r.right - x).max(r.left + x), r.bottom);
+                            crate::draw_text(dc, &text, &format, inside, style::TEXT_DIM)?;
                         }
                     }
                 }
@@ -725,47 +744,7 @@ mod tests {
         assert_eq!(gap_before(heading, 10.0), 10.0 + style::HEADING_GAP_EXTRA);
     }
 
-    #[test]
-    fn parses_a_document_at_the_preview_byte_limit() {
-        let source = "x".repeat(MAX_BYTES);
-        let blocks = parse(&source);
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(text_of(&blocks[0]).len(), MAX_BYTES);
-    }
     use super::*;
-
-    #[test]
-    fn image_failures_are_not_retried_on_redraw() {
-        let mut state: Option<Result<()>> = None;
-        assert!(load_once(&mut state, || Err(windows::core::Error::empty())).is_err());
-        assert!(load_once(&mut state, || panic!("must not retry")).is_err());
-        let mut ready = None;
-        assert_eq!(*load_once(&mut ready, || Ok(42)).unwrap(), 42);
-        assert_eq!(*load_once(&mut ready, || panic!("already loaded")).unwrap(), 42);
-    }
-
-    #[test]
-    fn embedded_images_obey_source_pixel_and_cache_limits() {
-        assert_eq!(image_size(0, 12, 10, IMAGE_CACHE_BYTES), None);
-        assert_eq!(image_size(u32::MAX, u32::MAX, 10, IMAGE_CACHE_BYTES), Some((10, 10)));
-        assert_eq!(image_size(8000, 6000, 1000, IMAGE_CACHE_BYTES), Some((1000, 750)));
-        assert_eq!(image_size(1, u32::MAX, 1, IMAGE_CACHE_BYTES), None);
-        assert_eq!(image_size(4000, 3000, 1000, 3_000_000), Some((1000, 750)));
-        assert_eq!(image_size(4000, 3000, 1000, 2_999_999), None);
-    }
-
-    #[test]
-    fn scrolling_releases_offscreen_images_but_preserves_real_decode_failures() {
-        let mut cache = Some(Ok(42));
-        super::evict_offscreen(&mut cache, true);
-        assert_eq!(*super::load_once(&mut cache, || panic!("visible image retained")).unwrap(), 42);
-        super::evict_offscreen(&mut cache, false);
-        assert!(cache.is_none());
-        assert_eq!(*super::load_once(&mut cache, || Ok(84)).unwrap(), 84);
-        let mut failure: Option<windows::core::Result<i32>> = Some(Err(windows::core::Error::empty()));
-        super::evict_offscreen(&mut failure, false);
-        assert!(super::load_once(&mut failure, || panic!("broken image must not retry")).is_err());
-    }
 
     fn text_of(b: &Block) -> &str {
         match b {

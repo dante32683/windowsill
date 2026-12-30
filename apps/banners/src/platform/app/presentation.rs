@@ -73,11 +73,20 @@ impl App {
         let Some(mut card) = self.engine.cards.iter().find(|c| c.id == id).cloned() else {
             return Ok(());
         };
-        if let Some(key) = &card.resumes {
-            self.engine.resume(key, now);
-            self.sync(false, false)?;
-            self.update_status(now);
-            return Ok(());
+        match &card.own {
+            Some(Own::Pause(key)) => {
+                self.engine.resume(key, now);
+                self.sync(false, false)?;
+                self.update_status(now);
+                return Ok(());
+            }
+            Some(Own::NotOpened) => {
+                self.engine.dismiss(id);
+                self.sync(false, false)?;
+                self.open_notification_center(now);
+                return Ok(());
+            }
+            None => {}
         }
         let rule = self.rules.rule_for(&card.key).cloned();
         if let Some(notice) =
@@ -96,20 +105,31 @@ impl App {
         });
         Ok(())
     }
-    pub(super) fn activate_pending(&mut self, now: i64, rendered: bool) {
+    /// Opens the apps of clicked cards once their exit has begun. One that can't be opened gets a card saying so,
+    /// and the tray keeps the line until the next action.
+    pub(super) fn activate_pending(&mut self, now: i64, rendered: bool) -> Result<()> {
         let mut rest = vec![];
         for pending in std::mem::take(&mut self.pending_activation) {
             if rendered || now >= pending.at {
                 let opened =
                     activate::activate(&pending.card, pending.rule.as_ref(), &mut self.catalog);
-                self.action_problem =
-                    (!opened).then(|| "Couldn't open the notification's app".into());
+                self.action_problem = (!opened).then(|| open_failed(pending.card.app_name()));
+                if !opened {
+                    self.engine.not_opened(&pending.card, now);
+                }
                 self.update_status(now);
             } else {
                 rest.push(pending);
             }
         }
         self.pending_activation = rest;
+        // Draws the card of an open that failed; otherwise nothing has changed and this does nothing.
+        self.sync(false, false)
+    }
+    fn open_notification_center(&mut self, now: i64) {
+        self.action_problem = (!activate::shell("ms-actioncenter:"))
+            .then(|| "Couldn't open Notification Center".into());
+        self.update_status(now);
     }
     pub(super) fn card_command(
         &mut self,
@@ -118,9 +138,7 @@ impl App {
         now: i64,
     ) -> Result<()> {
         if matches!(command, cards::Command::Center) {
-            self.action_problem = (!activate::shell("ms-actioncenter:"))
-                .then(|| "Couldn't open Notification Center".into());
-            self.update_status(now);
+            self.open_notification_center(now);
             return Ok(());
         }
         let Some(key) = self

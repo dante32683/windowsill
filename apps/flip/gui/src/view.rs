@@ -175,8 +175,10 @@ impl Targets {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Progress {
-    /// No bar.
+    /// No bar: no job has run, or the last one didn't do all its work.
     None,
+    /// No bar once its finish has played (`track_finish`): the last job did everything it was asked to.
+    Complete,
     /// Work is running but nothing is measured yet: a segment sweeps along the track.
     Indeterminate,
     Measured(f64),

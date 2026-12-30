@@ -257,16 +257,19 @@ fn shut_down_after(result: Result<()>) -> Result<()> {
     result
 }
 
-/// For the commands that become the resident: with none running, the installed front copy hands off to the
-/// uiAccess copy and this process exits. With one running, `ui::run` signals it as before.
+/// For the commands that become the resident: whether this process is now it. With one running, that one is asked to
+/// show itself (`show_now`) and the answer is false. With none, the installed front copy hands off to the uiAccess
+/// copy and this process exits, so a front copy never goes on to the claim, even when the running Scout quits
+/// meanwhile.
 #[cfg(windows)]
-fn enter_resident() {
-    if ui::resident_running() {
-        return;
+fn become_resident(show_now: bool) -> Result<bool> {
+    if ui::another_is_running(show_now)? {
+        return Ok(false);
     }
     if let Some(code) = sill::uiaccess::enter_resident("Scout", ui::log).exit_code() {
         std::process::exit(code);
     }
+    ui::claim_single(show_now)
 }
 
 fn run() -> Result<()> {
@@ -274,23 +277,17 @@ fn run() -> Result<()> {
     #[cfg(windows)]
     match &args.command {
         None | Some(Command::Show) => {
-            enter_resident();
-            let Some(_single) = ui::claim_single(true)? else {
+            if !become_resident(true)? {
                 return Ok(());
-            };
+            }
             return shut_down_after(ui::run(ui::Start::Popup, args.history.clone()));
         }
         Some(Command::Daemon { show }) => {
             // The supervisor claims the single instance and holds it for its whole life, so a start during a crash
             // or recycle restart finds Scout running instead of starting a second copy; its child skips both the
             // hand-off and the claim (`ui::claim_single`).
-            let mut _single = None;
-            if !sill::supervise::supervised() {
-                enter_resident();
-                let Some(claimed) = ui::claim_single(*show)? else {
-                    return Ok(());
-                };
-                _single = Some(claimed);
+            if !sill::supervise::supervised() && !become_resident(*show)? {
+                return Ok(());
             }
             // Only the sign-in daemon restarts after a crash; `scout`, `scout show`, and the CLI run as they are.
             if let sill::supervise::Role::Supervisor(code) = sill::supervise::run("Scout", ui::log)

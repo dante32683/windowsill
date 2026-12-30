@@ -403,7 +403,7 @@ mod tests {
         Security::{SetFileSecurityW, TOKEN_ELEVATION, TokenElevation},
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_READ_ATTRIBUTES, GetFileInformationByHandle, OPEN_EXISTING,
+            FILE_READ_ATTRIBUTES, GetFileInformationByHandle, OPEN_EXISTING, SYNCHRONIZE,
         },
     };
 
@@ -441,6 +441,11 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    /// What reading a folder's descriptor by reference takes: READ_CONTROL, plus the SYNCHRONIZE and
+    /// FILE_READ_ATTRIBUTES that every Win32 open adds. An open by path gets the last one from the parent folder's
+    /// list right; an open by ID has no parent to get it from.
+    const OPEN_BY_ID: u32 = READ_CONTROL.0 | SYNCHRONIZE.0 | FILE_READ_ATTRIBUTES.0;
 
     fn me() -> String {
         scout_index_protocol::os::current_user().unwrap()
@@ -490,7 +495,7 @@ mod tests {
     /// the desktop session).
     ///
     /// The service reads descriptors as SYSTEM with the backup privilege; the test has neither, so every
-    /// existing folder grants this user READ_CONTROL, and the test asserts the descriptor was read. Without
+    /// existing folder grants this user `OPEN_BY_ID`, and the test asserts the descriptor was read. Without
     /// that, an unelevated run can't open "admins" by reference (OpenFileById is denied even to its owner),
     /// `may_list` takes the denial for a gone folder, and "not listable" would pass without `AccessCheck`.
     #[test]
@@ -517,7 +522,9 @@ mod tests {
         );
         let admins = folder(
             "admins",
-            Some(format!("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;RC;;;{me})")),
+            Some(format!(
+                "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;{OPEN_BY_ID:#x};;;{me})"
+            )),
         );
         let gone_path = root.join("gone");
         std::fs::create_dir(&gone_path).unwrap();

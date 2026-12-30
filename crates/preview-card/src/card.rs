@@ -34,6 +34,7 @@ use windows::{
 use windows_numerics::Matrix3x2;
 
 mod ahead;
+mod arrive;
 mod hardware;
 mod layout;
 mod reveal;
@@ -311,7 +312,7 @@ impl<T> Card<T> {
             missing: false,
             rect: Px::default(),
             full: false,
-            animate: motion::animations_enabled(),
+            animate: sill::motion::animations_enabled(),
             settle_at: None,
             moving: None,
             fading_until: None,
@@ -379,12 +380,7 @@ impl<T> Card<T> {
 
     /// The viewer knows only a wake callback. Window ownership and message dispatch stay in the card.
     pub(crate) fn start_loading(&mut self) {
-        let window = self.hwnd.0 as isize;
-        self.content.start_loading(Box::new(move || {
-            // SAFETY: no pointers cross threads. Even a reused/destroyed HWND receives only a harmless wake;
-            // the actual result remains in the waiting content's private, generation-tagged reply channel.
-            let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_NULL, WPARAM(0), LPARAM(0)) };
-        }));
+        self.content.start_loading(wake_of(self.hwnd));
     }
 
     /// Keeps the card above `owner` (Scout's popup asking Peep for a preview).
@@ -699,17 +695,18 @@ impl<T> Card<T> {
             self.read_ahead_when_idle();
         }
         if self.close_at.is_none()
-            && let Some(content) = self.content.take_loaded(&self.gfx)
+            && arrive::take_arrived(&mut self.content, &self.gfx, &self.subject.name, || wake_of(self.hwnd))
         {
-            self.content = content;
-            self.content.set_name(&self.subject.name);
             // A file that had to be waited for (cloud, network) can turn out to be a video.
             self.use_hardware_if_needed();
-            self.watch = self
-                .subject
-                .watched()
-                .filter(|file| peep_viewer::needs_wait(file) != Some(peep_viewer::Wait::Network))
-                .map(|file| Watch::new(watch::stamp_of(file), now));
+            // A watch already on the file (a slow SVG's) keeps its stamp, so a write during the load still shows up.
+            if self.watch.is_none() {
+                self.watch = self
+                    .subject
+                    .watched()
+                    .filter(|file| peep_viewer::needs_wait(file) != Some(peep_viewer::Wait::Network))
+                    .map(|file| Watch::new(watch::stamp_of(file), now));
+            }
             let reopened = std::mem::take(&mut self.reloaded.loading);
             // A file that had to be waited for opens at the place it was left too (a reload keeps its own place).
             if !reopened {
@@ -906,7 +903,7 @@ impl<T> Card<T> {
                     (self.log)(&format!("draw {}: {error}; using the icon card", file.display()));
                     self.pressed = None;
                     self.pending_click = None;
-                    self.content = peep_viewer::failed(&self.gfx, &file, "Couldn't show preview");
+                    self.content = peep_viewer::failed_draw(&self.gfx, &file, self.content.kind());
                     self.content.set_name(&self.subject.name);
                     self.using_draw_fallback = true;
                     // Replace any partial content already painted before the viewer failed (Clear keeps to the clip).
@@ -944,4 +941,14 @@ fn post_reveal(host: isize, message: u32, token: u64) {
     // If the host is gone, the app is shutting down and never reveals this card.
     // SAFETY: posting to a window handle is safe even if the window has gone.
     let _ = unsafe { PostMessageW(Some(HWND(host as *mut _)), message, WPARAM(token as usize), LPARAM(0)) };
+}
+
+/// Wakes the loop that turns the card of window `hwnd`, from any thread.
+fn wake_of(hwnd: HWND) -> arrive::Wake {
+    let window = hwnd.0 as isize;
+    Box::new(move || {
+        // SAFETY: no pointers cross threads. Even a reused/destroyed HWND receives only a harmless wake;
+        // the actual result remains in the waiting content's private, generation-tagged reply channel.
+        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_NULL, WPARAM(0), LPARAM(0)) };
+    })
 }

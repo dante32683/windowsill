@@ -41,6 +41,8 @@ fn main() -> windows::core::Result<()> {
         (Some(w), Some(h)) => Size { w, h },
         _ => content.fit(ROOM, scale),
     };
+    // The loop below looks for the loaded content itself, so nothing needs waking.
+    content.start_loading(Box::new(|| {}));
     let hover = std::env::var("DRAW_SNAPSHOT_HOVER").ok().and_then(|at| {
         let (x, y) = at.split_once(',')?;
         Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
@@ -67,6 +69,10 @@ fn main() -> windows::core::Result<()> {
     for _ in 0..FRAMES {
         if hover.is_some() {
             content.hover(hover, size);
+        }
+        // A slow SVG or a waited-for file fills in, as in a card, at the size the snapshot began with.
+        if let Some(loaded) = content.take_loaded(&gfx) {
+            content = loaded;
         }
         // SAFETY: BeginDraw and EndDraw bracket the draw on this thread's context.
         unsafe {

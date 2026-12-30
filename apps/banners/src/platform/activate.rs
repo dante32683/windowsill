@@ -58,6 +58,7 @@ pub fn shell(target: &str) -> bool {
         opened
     }
 }
+/// Brings the card's app to the front or starts it. False when Windows refused, with the reason in the log.
 pub fn activate(card: &Card, rule: Option<&AppRule>, catalog: &mut Catalog) -> bool {
     if let Some(target) = rule
         .and_then(|r| r.launch.as_deref())
@@ -84,7 +85,9 @@ pub fn activate(card: &Card, rule: Option<&AppRule>, catalog: &mut Catalog) -> b
                 // Returns the previous visibility, not an error.
                 let _ = ShowWindow(window, SW_RESTORE);
             }
-            let foreground = SetForegroundWindow(window).as_bool();
+            // Refused also when the window already came to the front, as after the desktop switch.
+            let foreground =
+                SetForegroundWindow(window).as_bool() || GetForegroundWindow() == window;
             if !foreground {
                 log(&format!("foreground refused for {id}"));
             }

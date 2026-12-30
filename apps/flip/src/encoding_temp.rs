@@ -150,32 +150,50 @@ impl AsRef<Path> for Output {
 /// without it.
 const ROOT_OVERRIDE: &str = "FLIP_ENCODING_ROOT";
 
+/// The folder `test_process_folder` made, for `delete_test_process_folder`.
+static TEST_PROCESS_FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// For test processes only: one temporary folder for this process's shared test state, made by the first call and
+/// deleted as the process ends. Rust drops no statics, so a `TempDir` in one would leave its folder behind in every
+/// run; the C runtime runs `atexit` functions when `main` returns, which is how a test binary whose tests all passed
+/// ends. A failed run ends through `ExitProcess`, which skips them, and leaves the folder to look into.
+fn test_process_folder() -> &'static Path {
+    unsafe extern "C" {
+        /// The C runtime's `atexit`; 0 when the function was registered.
+        safe fn atexit(function: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn delete_test_process_folder() {
+        if let Some(folder) = TEST_PROCESS_FOLDER.get() {
+            // Nothing is left to report to at exit; a folder that won't go stays in the temp folder.
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+    TEST_PROCESS_FOLDER.get_or_init(|| {
+        let folder = tempfile::tempdir().expect("a temporary folder for the tests' shared state");
+        // Registering fails only when memory runs out; the folder then stays, as after a failed run.
+        atexit(delete_test_process_folder);
+        folder.keep()
+    })
+}
+
 /// For test processes only: points `FLIP_ENCODING_ROOT` at one temporary folder for the whole process, so its
 /// conversions keep their ownership records out of the real `%LOCALAPPDATA%\Flip\encoding`. Every test that
 /// converts calls it first; CLI children started afterwards inherit the variable. Returns the folder holding the
-/// registry, which lives until the process ends.
+/// registry, which lives until the process ends (`test_process_folder`); tests may keep other shared files in it.
 #[doc(hidden)]
 pub fn isolate_registry_for_tests() -> &'static Path {
-    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = tempfile::tempdir().expect("a temporary folder for the tests' encoding registry");
-        // SAFETY: set once, inside this initializer, before any conversion in this process reads it; every later
-        // call returns the same folder without writing the environment again.
-        unsafe { std::env::set_var(ROOT_OVERRIDE, dir.path().join("encoding")) };
-        dir
-    })
-    .path()
+    static SET: Once = Once::new();
+    let folder = test_process_folder();
+    // SAFETY: set once, before any conversion in this process reads it; every later call returns the same folder
+    // without writing the environment again.
+    SET.call_once(|| unsafe { std::env::set_var(ROOT_OVERRIDE, folder.join("encoding")) });
+    folder
 }
 
 /// One temporary registry for this unit-test process, so no unit test writes into the real one.
 #[cfg(test)]
 fn unit_test_registry() -> PathBuf {
-    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        tempfile::tempdir().expect("a temporary folder for the unit tests' registry")
-    })
-    .path()
-    .join("encoding")
+    test_process_folder().join("encoding")
 }
 
 fn registry() -> Result<PathBuf> {

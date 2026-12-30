@@ -363,6 +363,29 @@ mod tests {
     }
 
     #[test]
+    fn every_reason_fits_its_line() {
+        use crate::{codec, failure};
+        let gfx = Gfx::with(crate::Renderer::Software).unwrap();
+        let format = gfx.format(style::UI_FONT, style::FALLBACK_DETAIL_SIZE, DWRITE_FONT_WEIGHT_NORMAL).unwrap();
+        let room = style::FALLBACK_W - 2.0 * style::FALLBACK_MARGIN;
+        for reason in [
+            failure::PDF_PROTECTED,
+            failure::SVG_BUSY,
+            failure::SVG_TIMEOUT,
+            failure::SVG_LARGE,
+            codec::NO_WEBP,
+            codec::NO_HEIF,
+            codec::NO_HEVC,
+            codec::NO_AV1,
+        ] {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            // SAFETY: the metrics outlive the call that fills them.
+            unsafe { gfx.layout(reason, &format, f32::MAX, style::FALLBACK_DETAIL_H).unwrap().GetMetrics(&mut metrics) }.unwrap();
+            assert!(metrics.width <= room, "{reason}: {} of {room}", metrics.width);
+        }
+    }
+
+    #[test]
     fn a_one_line_name_keeps_the_earlier_stack() {
         // The detail line 28 DIPs below the name's top and the button 76 below the icon, as before wrapping.
         assert_eq!(style::FALLBACK_NAME_LINE_H + style::FALLBACK_DETAIL_GAP, 28.0);

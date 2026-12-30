@@ -51,10 +51,9 @@ const SINGLE_INSTANCE: windows::core::PCWSTR = windows::core::w!("Local\\DanteMa
 fn run() -> windows::core::Result<()> {
     use sill::single::Claim;
     use windows::Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM},
+        Foundation::{LPARAM, WPARAM},
         System::{
             Ole::{OleInitialize, OleUninitialize},
-            Threading::CreateMutexW,
             WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
         },
         UI::{
@@ -75,19 +74,14 @@ fn run() -> windows::core::Result<()> {
     {
         std::process::exit(code);
     }
-    let single = unsafe { CreateMutexW(None, false, SINGLE_INSTANCE)? };
-    // A name already taken is another start racing this one, or a squatter; `decide` tells which.
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS
-        && let Claim::Running(..) = Claim::decide(
-            SINGLE_INSTANCE,
-            *platform::app::CONTROLLER_CLASS,
-            supervisor_log,
-        )
+    // The child claims, not the supervisor, and holds the claim until it exits. A copy already running, or still
+    // starting, makes this one quit.
+    if Claim::take(
+        SINGLE_INSTANCE,
+        *platform::app::CONTROLLER_CLASS,
+        supervisor_log,
+    )? != Claim::Become
     {
-        unsafe {
-            // The process exits next, which closes the handle anyway.
-            let _ = CloseHandle(single);
-        }
         return Ok(());
     }
     unsafe {
@@ -100,8 +94,6 @@ fn run() -> windows::core::Result<()> {
     unsafe {
         RoUninitialize();
         OleUninitialize();
-        // Shutdown: the process exits next and releases the mutex either way.
-        let _ = CloseHandle(single);
     }
     result
 }

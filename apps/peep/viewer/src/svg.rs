@@ -1,10 +1,10 @@
 //! SVG through resvg: parsed once, rasterized at the size it is drawn, so vector art stays sharp at any
 //! size. Parsing and every rasterization run on one worker thread, because what a document costs depends on its
-//! filters and blurs, not its size, and the UI thread must never wait on that. Slow or oversized documents use
-//! the host's normal icon fallback.
+//! filters and blurs, not its size, and the UI thread must never wait on that. Oversized documents use the host's
+//! normal icon fallback.
 //!
-//! The worker parses and draws a first bitmap while `open` waits at most `WORKER_WAIT`; past that the card is the
-//! "timed out" fallback. After that the preview draws the bitmap it has, scaled, and asks the worker for the exact
+//! The worker parses and draws a first bitmap while `open` waits at most `WORKER_WAIT`; past that the icon card says
+//! "Loading…" and fills in when the worker is done, or gives up after `GIVE_UP` (`opening.rs`). After that the preview draws the bitmap it has, scaled, and asks the worker for the exact
 //! size in the background (resize, zoom, a different display scale), swapping the sharper bitmap in when it lands.
 //!
 //! The wheel, Ctrl+=, and a drag zoom and pan as they do a photo (`zoom.rs`), and the art is drawn again at the
@@ -17,6 +17,9 @@ mod limits;
 #[path = "svg/source.rs"]
 mod source;
 use source::{parse_svg, read_source};
+#[path = "svg/opening.rs"]
+mod opening;
+use opening::{Reply, StartingGuard};
 
 use crate::{
     Content, Gfx, Kind, NavKey, Size,
@@ -30,7 +33,7 @@ use std::{
     sync::{
         Arc, LazyLock, Once,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
+        mpsc::{Receiver, Sender, TryRecvError},
     },
     time::{Duration, Instant},
 };
@@ -52,8 +55,13 @@ const MAX_SIDE: u32 = 8192;
 pub(crate) const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PIXELS: u64 = 4 * 1024 * 1024;
 /// How long `open` waits for the worker to parse the document and draw its first bitmap. A chosen budget: an
-/// ordinary icon or illustration finishes well inside it, and a hostile filter stack fails the preview after it.
+/// ordinary icon or illustration finishes well inside it, and a slower one shows the icon card until it is done.
 const WORKER_WAIT: Duration = Duration::from_millis(250);
+/// How long the icon card waits for a slow document before it says why there is no art. A chosen bound, far past any
+/// real drawing's parse, so a hostile file can't say "Loading…" forever.
+const GIVE_UP: Duration = Duration::from_secs(30);
+/// How often a waiting card looks again in case the worker's wake never reached it: the file watch's own pace.
+const WAKE_MISSED_LOOK: Duration = Duration::from_millis(style::FILE_WATCH_MS);
 /// The long side, in pixels, of the first bitmap. It is drawn before the card's real size is known, so it is a
 /// middle size that a card enlarges or shrinks smoothly until the exact one arrives.
 const FIRST_BITMAP_SIDE: f32 = 1024.0;
@@ -75,21 +83,6 @@ static FONTS: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 static FONT_WARMUP: Once = Once::new();
-/// True while a worker is parsing a document or drawing its first bitmap: the work that can run away on a hostile
-/// file and outlive the `WORKER_WAIT` that gave up on it. `open` refuses a new document meanwhile, so timed-out
-/// workers can't pile up. A worker waiting for requests, or drawing a later size, doesn't count: arrowing from one
-/// SVG to the next (or a reload after an edit) opens the new one while the old preview is still alive.
-static STARTING: AtomicBool = AtomicBool::new(false);
-
-/// Holds `STARTING` for the worker's start-up and clears it when dropped, even on a panic.
-struct StartingGuard;
-
-impl Drop for StartingGuard {
-    fn drop(&mut self) {
-        STARTING.store(false, Ordering::Release);
-    }
-}
-
 pub(crate) fn warm_up() {
     FONT_WARMUP.call_once(|| {
         std::thread::spawn(|| {
@@ -215,29 +208,13 @@ pub struct Svg {
 }
 
 impl Svg {
-    pub fn open(_gfx: &Gfx, path: &Path) -> std::result::Result<Svg, crate::PreviewError> {
-        Svg::start(path, WORKER_WAIT)
+    /// The art, or the icon card that fills in with it (`opening.rs`).
+    pub fn open(gfx: &Gfx, path: &Path) -> std::result::Result<Box<dyn Content>, crate::PreviewError> {
+        opening::open(gfx, path)
     }
 
-    /// Starts the worker and waits up to `wait` for its first bitmap. Needs no graphics device, so tests call it
-    /// directly.
-    fn start(path: &Path, wait: Duration) -> std::result::Result<Svg, crate::PreviewError> {
-        let path = path.to_path_buf();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let (requests_tx, requests_rx) = mpsc::channel();
-        let (frames_tx, frames_rx) = mpsc::channel();
-        if STARTING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Err(crate::PreviewError::SvgBusy);
-        }
-        let guard = StartingGuard;
-        let frame_waiting = Arc::new(AtomicBool::new(false));
-        let worker_waiting = Arc::clone(&frame_waiting);
-        spawn_worker(move || run_worker(&path, ready_tx, requests_rx, frames_tx, &worker_waiting, guard))?;
-        let ready = ready_rx.recv_timeout(wait).map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => crate::PreviewError::SvgTimeout,
-            mpsc::RecvTimeoutError::Disconnected => crate::PreviewError::from(Error::empty()),
-        })?;
-        let ready = ready?;
+    /// The preview of a document whose `worker` has drawn its first bitmap.
+    fn new(ready: Ready, worker: Worker) -> Svg {
         let first = &ready.first;
         let backing = crate::backing::wants_buffer(
             &first.bgra,
@@ -245,11 +222,11 @@ impl Svg {
             first.height,
             first.width as usize * BGRA_BYTES_PER_PIXEL as usize,
         );
-        Ok(Svg {
+        Svg {
             backing,
             width: ready.width,
             height: ready.height,
-            worker: Some(Worker { requests: requests_tx, frames: frames_rx, frame_waiting }),
+            worker: Some(worker),
             pending: None,
             arrived: Some(ready.first),
             base: None,
@@ -261,7 +238,7 @@ impl Svg {
             panner: Panner::default(),
             pan_origin: (0.0, 0.0),
             scale: 1.0,
-        })
+        }
     }
 
     /// Where the art sits in `area` at fit (zoom 1): x, y, width, height.
@@ -356,17 +333,12 @@ impl Svg {
     }
 }
 
-/// Runs `work` on a thread whose stack holds the deepest document `parse_svg` admits.
-fn spawn_worker(work: impl FnOnce() + Send + 'static) -> std::result::Result<(), Error> {
-    std::thread::Builder::new().stack_size(source::WORKER_STACK_BYTES).spawn(work).map(drop).map_err(Error::from)
-}
-
 /// The worker thread: parse, draw the first bitmap, report, then draw whatever bitmaps are asked for until the
-/// preview goes away. A parse or draw that fails is reported (before `ready`) or ends the thread (after it).
+/// preview goes away. A parse or draw that fails is reported (through `reply`) or ends the thread (after it).
 /// `starting` is released once the first bitmap is drawn or the start-up fails.
 fn run_worker(
     path: &Path,
-    ready: SyncSender<std::result::Result<Ready, crate::PreviewError>>,
+    reply: Reply,
     requests: Receiver<Region>,
     frames: Sender<Frame>,
     frame_waiting: &AtomicBool,
@@ -376,24 +348,24 @@ fn run_worker(
     {
         Ok(tree) => tree,
         Err(error) => {
-            let _ = ready.send(Err(error));
+            reply.send(Err(error));
             return;
         }
     };
     let size = tree.size();
     let (width, height) = (size.width(), size.height());
     if !(width.is_finite() && height.is_finite()) || width < 1.0 || height < 1.0 {
-        let _ = ready.send(Err(Error::empty().into()));
+        reply.send(Err(Error::empty().into()));
         return;
     }
     let (first_w, first_h) = first_raster_size(width, height);
     let Some(first) = render_frame(&tree, (width, height), Region::whole((first_w, first_h))) else {
-        let _ = ready.send(Err(Error::empty().into()));
+        reply.send(Err(Error::empty().into()));
         return;
     };
     drop(starting);
-    // A timed-out open has dropped the receiver; the worker then stops instead of waiting for requests.
-    if ready.send(Ok(Ready { width, height, first })).is_err() {
+    // A closed preview has dropped the receiver; the worker then stops instead of waiting for requests.
+    if !reply.send(Ok(Ready { width, height, first })) {
         return;
     }
     while let Ok(mut wanted) = requests.recv() {
@@ -637,7 +609,7 @@ impl Content for Svg {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{opening::tests::serial, *};
 
     #[test]
     fn red_and_blue_swap_and_the_rest_stays() {
@@ -723,35 +695,31 @@ mod tests {
         assert_eq!((w, h), (1024, 512));
     }
 
-    /// Runs the worker on a temporary file, the way `Svg::open` does, without Direct2D. The first value is the
-    /// file's folder, which goes when it is dropped.
-    fn start_worker(svg: &[u8]) -> (tempfile::TempDir, std::result::Result<Ready, crate::PreviewError>, Worker) {
+    /// Opens a temporary file's art without Direct2D. The first value is the file's folder, which goes when it is
+    /// dropped.
+    fn start_art(svg: &[u8]) -> (tempfile::TempDir, std::result::Result<Svg, crate::PreviewError>) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.svg");
         std::fs::write(&file, svg).unwrap();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let (requests_tx, requests_rx) = mpsc::channel();
-        let (frames_tx, frames_rx) = mpsc::channel();
-        let frame_waiting = Arc::new(AtomicBool::new(false));
-        let worker_waiting = Arc::clone(&frame_waiting);
-        spawn_worker(move || run_worker(&file, ready_tx, requests_rx, frames_tx, &worker_waiting, StartingGuard)).unwrap();
-        (
-            dir,
-            ready_rx.recv_timeout(crate::style::UNHURRIED).unwrap(),
-            Worker { requests: requests_tx, frames: frames_rx, frame_waiting },
-        )
+        (dir, open_art(&file))
+    }
+
+    fn open_art(file: &Path) -> std::result::Result<Svg, crate::PreviewError> {
+        opening::Start::new(file.to_path_buf()).wait(crate::style::UNHURRIED).expect("the worker reports")
     }
 
     #[test]
     fn worker_draws_the_first_bitmap_and_then_the_sizes_asked_for() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="red"/><rect x="50" width="50" height="50" fill="blue"/></svg>"#;
-        let (_dir, ready, worker) = start_worker(svg);
-        let ready = ready.unwrap();
-        assert_eq!((ready.width, ready.height), (100.0, 50.0));
-        assert_eq!((ready.first.width, ready.first.height), (256, 128));
-        assert_eq!(ready.first.bgra.len(), 256 * 128 * 4);
+        let _serial = serial();
+        let (_dir, art) = start_art(svg);
+        let mut art = art.unwrap();
+        assert_eq!((art.width, art.height), (100.0, 50.0));
+        let (first, worker) = (art.arrived.take().unwrap(), art.worker.take().unwrap());
+        assert_eq!((first.width, first.height), (256, 128));
+        assert_eq!(first.bgra.len(), 256 * 128 * 4);
         // Red, premultiplied, in BGRA order: blue 0, green 0, red 255, alpha 255.
-        assert_eq!(&ready.first.bgra[..4], &[0, 0, 255, 255]);
+        assert_eq!(&first.bgra[..4], &[0, 0, 255, 255]);
         worker.requests.send(Region::whole((40, 20))).unwrap();
         let frame = worker.frames.recv_timeout(crate::style::UNHURRIED).unwrap();
         assert_eq!((frame.width, frame.height), (40, 20));
@@ -772,12 +740,9 @@ mod tests {
         assert!(frames.recv_timeout(Duration::from_secs(10)).is_err());
     }
 
-    /// The start-up flag is process-wide, so the tests that start workers or hold it run one at a time.
-    static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn an_open_preview_does_not_block_the_next_one() {
-        let _serial = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = serial();
         let dir = std::env::temp_dir().join(format!("peep-svg-chain-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40"/></svg>"#;
@@ -785,17 +750,17 @@ mod tests {
         std::fs::write(&a, svg).unwrap();
         std::fs::write(&b, svg).unwrap();
         // Hosts open the next preview while the old one is alive, then drop the old one.
-        let first = Svg::start(&a, crate::style::UNHURRIED).expect("first SVG");
-        let second = Svg::start(&b, crate::style::UNHURRIED).expect("second SVG while the first is open");
+        let first = open_art(&a).expect("first SVG");
+        let second = open_art(&b).expect("second SVG while the first is open");
         // The same file again, as a reload after an edit does.
-        let third = Svg::start(&b, crate::style::UNHURRIED).expect("a reload while the old preview is open");
+        let third = open_art(&b).expect("a reload while the old preview is open");
         drop((first, second, third));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_requested_size_makes_the_preview_due_once_its_frame_lands() {
-        let _serial = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = serial();
         let dir = std::env::temp_dir().join(format!("peep-svg-due-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.svg");
@@ -804,7 +769,7 @@ mod tests {
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40"/></svg>"#,
         )
         .unwrap();
-        let mut svg = Svg::start(&file, crate::style::UNHURRIED).expect("SVG");
+        let mut svg = open_art(&file).expect("SVG");
         assert!(svg.due().is_none(), "nothing is on its way");
         svg.request(Region::whole((50, 50)));
         // A rolling deadline (always a poll interval ahead) would never reach `now`, and the host would never draw.
@@ -819,20 +784,10 @@ mod tests {
     }
 
     #[test]
-    fn a_stuck_start_up_refuses_the_next_open_until_it_ends() {
-        let _serial = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Another worker is parsing: a new open is refused rather than starting a second slow worker.
-        assert!(STARTING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok());
-        let result = Svg::start(Path::new("whatever.svg"), crate::style::UNHURRIED);
-        assert!(matches!(result, Err(crate::PreviewError::SvgBusy)));
-        drop(StartingGuard);
-        assert!(!STARTING.load(Ordering::Acquire));
-    }
-
-    #[test]
     fn worker_reports_a_document_that_does_not_parse() {
-        let (_dir, ready, _worker) = start_worker(b"not svg");
-        assert!(ready.is_err());
+        let _serial = serial();
+        let (_dir, art) = start_art(b"not svg");
+        assert!(art.is_err());
     }
 
     #[test]

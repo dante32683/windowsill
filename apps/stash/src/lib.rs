@@ -37,8 +37,8 @@ pub(crate) const UNHURRIED: std::time::Duration = std::time::Duration::from_secs
 use sill::single::Claim;
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM},
-        System::{Ole::OleInitialize, Threading::CreateMutexW},
+        Foundation::{HWND, LPARAM, WPARAM},
+        System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, WM_CLOSE},
@@ -49,14 +49,18 @@ use windows::{
 
 const SINGLE_INSTANCE: PCWSTR = w!("Local\\StashSingleInstance");
 
-/// What a start does when a copy is already running, whose verified host window is `host` in process `pid`:
-/// `open` and `quit` signal it, anything else does nothing.
-fn signal_for(host: HWND, pid: u32, command: &str) -> Result<()> {
-    match command {
-        "open" => signal_running_instance(host, pid, app::WM_OPEN, hook::now_ticks() as isize),
-        "quit" => signal_running_instance(host, pid, WM_CLOSE, 0),
-        _ => Ok(()),
+/// Whether another copy has this start covered: `open` and `quit` signal a running one, anything else asks nothing.
+/// One still starting has no window to ask: `open` says so, and `quit` exits 1 (`Claim::decide` logged why).
+fn covered_by(claim: Claim, command: &str) -> Result<bool> {
+    match (claim, command) {
+        (Claim::Become, _) => return Ok(false),
+        (Claim::Running(host, pid), "open") => signal_running_instance(host, pid, app::WM_OPEN, hook::now_ticks() as isize)?,
+        (Claim::Running(host, pid), "quit") => signal_running_instance(host, pid, WM_CLOSE, 0)?,
+        (Claim::Starting, "open") => app::show_message("Stash is still starting. Try again in a moment."),
+        (Claim::Starting, "quit") => std::process::exit(1),
+        _ => {}
     }
+    Ok(true)
 }
 
 fn signal_running_instance(host: HWND, pid: u32, message: u32, lparam: isize) -> Result<()> {
@@ -106,12 +110,11 @@ fn run(mut extension: Option<Box<dyn extension::Extension>>) -> Result<()> {
         // The supervisor's child skips the probe, the hand-off, and the mutex: its supervisor holds the mutex for its
         // whole life, so a start during a crash or recycle restart finds Stash running instead of starting a second
         // copy.
-        let mut _single = None;
         if !sill::supervise::supervised() {
             // A running copy gets `open` or `quit` and this process ends. The probe comes before the hand-off so the
             // front copy never starts a resident just to signal one.
-            if let Claim::Running(host, pid) = Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log) {
-                return signal_for(host, pid, &command);
+            if covered_by(Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log), &command)? {
+                return Ok(());
             }
             // `quit` only signals a running copy.
             if command == "quit" {
@@ -121,12 +124,8 @@ fn run(mut extension: Option<Box<dyn extension::Extension>>) -> Result<()> {
                 std::process::exit(code);
             }
             // Still the guard for two starts racing past the probe. Held here, before the supervisor starts.
-            _single = Some(CreateMutexW(None, false, SINGLE_INSTANCE)?);
-            // A name already taken is another start racing this one, or a squatter; `decide` tells which.
-            if GetLastError() == ERROR_ALREADY_EXISTS
-                && let Claim::Running(host, pid) = Claim::decide(SINGLE_INSTANCE, app::HOST_CLASS, app::log)
-            {
-                return signal_for(host, pid, &command);
+            if covered_by(Claim::take(SINGLE_INSTANCE, app::HOST_CLASS, app::log)?, &command)? {
+                return Ok(());
             }
         }
         if sill::uiaccess::active() {

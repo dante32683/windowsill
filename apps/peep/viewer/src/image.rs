@@ -143,7 +143,7 @@ pub(crate) fn warm_codecs() {
 
 /// How often the card looks for a finished decode while one runs (`decode.rs`): one 60 Hz frame, so a picture
 /// lands on the frame after its worker finishes. Only while a decode runs; an open picture is otherwise idle.
-const DECODE_POLL: Duration = Duration::from_millis(16);
+pub(crate) const DECODE_POLL: Duration = Duration::from_millis(16);
 
 /// A picture whose decode hasn't landed this long after it opened draws Windows' cached thumbnail of the file in its
 /// place (`stand_in.rs`), and the card shows with it. The suite's cohesion rule 1 (`docs/design.md`): work that
@@ -334,7 +334,7 @@ pub(crate) fn open_decoder(wic: &IWICImagingFactory, path: &Path) -> Result<IWIC
 
 /// The frame to show: an icon file holds the same picture at several sizes, often smallest first, so take the
 /// largest. Everything else shows frame 0.
-fn pick_frame(decoder: &IWICBitmapDecoder) -> Result<IWICBitmapFrameDecode> {
+pub(crate) fn pick_frame(decoder: &IWICBitmapDecoder) -> Result<IWICBitmapFrameDecode> {
     // SAFETY: plain WIC calls on valid objects; `GetSize` writes into the two locals.
     unsafe {
         let count = decoder.GetFrameCount()?;
@@ -589,9 +589,7 @@ impl Image {
         match answer {
             Ok(_) if orient != self.orient => {}
             Ok(pixels) => {
-                let size = D2D_SIZE_U { width: pixels.size.0, height: pixels.size.1 };
-                // SAFETY: `data` holds `size` rows `stride` bytes apart, premultiplied BGRA as `properties` says.
-                let bitmap = unsafe { dc.CreateBitmap(size, Some(pixels.data.as_ptr().cast()), pixels.stride(), &properties())? };
+                let bitmap = pixels.bitmap(dc)?;
                 self.log.push(format!("picture decoded {} px wide on a worker in {} ms", pixels.size.0, pixels.took.as_millis()));
                 self.backing = self.backing.or(pixels.backing);
                 if self.bitmap.as_ref().is_none_or(|(_, have)| *have <= width) {
@@ -991,7 +989,7 @@ mod color;
 #[cfg(test)]
 use color::names_srgb;
 pub(crate) use color::{apply_profile, color_profile, to_srgb};
-mod decode;
+pub(crate) mod decode;
 mod frames;
 mod stand_in;
 

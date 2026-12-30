@@ -141,7 +141,7 @@ impl Glide {
 
     /// The wheel moved the resting place of a view now at `at` to `to` (already held to the content's ends).
     pub fn turn(&mut self, at: f64, to: f64) -> Turn {
-        self.turn_with(at, to, crate::zoom::animations_enabled())
+        self.turn_with(at, to, sill::motion::animations_enabled())
     }
 
     fn turn_with(&mut self, at: f64, to: f64, animate: bool) -> Turn {
@@ -185,6 +185,17 @@ impl Glide {
         Some(self.spring.value)
     }
 
+    /// The content above the view grew by `by`, and the view moved with it: a glide goes on from the new place to
+    /// the same spot in the content.
+    pub fn shift(&mut self, by: f64) {
+        self.spring.value += by;
+        self.spring.target += by;
+        self.from += by;
+        if let Some(shown) = &mut self.shown {
+            *shown += by;
+        }
+    }
+
     /// When the next frame is due: at once while the view glides.
     pub fn due(&self) -> Option<Instant> {
         self.shown.is_some().then(Instant::now)
@@ -210,6 +221,16 @@ mod tests {
         assert_eq!(rows(&mut fraction, 0.25), 1);
         assert_eq!(rows(&mut fraction, -0.5), 0);
         assert_eq!(rows(&mut fraction, -0.5), -1);
+    }
+
+    #[test]
+    fn a_glide_goes_on_when_the_content_above_it_grows() {
+        let mut glide = Glide::default();
+        assert_eq!(glide.turn_with(100.0, 300.0, true), Turn::Glide);
+        let at = glide.advance(FRAME).unwrap();
+        glide.shift(50.0);
+        assert!(glide.carries(at + 50.0));
+        assert_eq!(glide.target(at + 50.0), 350.0);
     }
 
     /// Runs the glide to rest at 60 Hz, as a viewer's draws would, and returns every offset shown.

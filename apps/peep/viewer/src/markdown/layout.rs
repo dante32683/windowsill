@@ -1,4 +1,4 @@
-//! Fallible DirectWrite layout and bounded embedded image resources.
+//! Fallible DirectWrite layout.
 
 use super::parse::Li;
 use super::*;
@@ -80,7 +80,8 @@ pub(super) enum Kind {
         done: bool,
     },
     Image {
-        slot: usize,
+        /// Its index in `Pictures`.
+        picture: usize,
         rect: D2D_RECT_F,
     },
 }
@@ -91,13 +92,6 @@ pub(super) struct Item {
     pub(super) kind: Kind,
 }
 
-pub(super) struct ImageSlot {
-    pub(super) frame: IWICBitmapFrameDecode,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) bitmap: Option<Result<ID2D1Bitmap1>>,
-}
-
 /// A document laid out from the top, one top-level block at a time. Everything above `height` is final, so
 /// laying out more never moves what is already there.
 pub(super) struct Laid {
@@ -106,16 +100,76 @@ pub(super) struct Laid {
     /// How many top-level blocks are laid out.
     pub(super) next: usize,
     pub(super) items: Vec<Item>,
-    pub(super) images: Vec<ImageSlot>,
-    pub(super) image_bytes: u64,
-    /// Source bytes of the images decoded so far, against `IMAGE_SOURCE_BYTES`.
-    pub(super) image_source_bytes: u64,
 }
 
 impl Laid {
     pub(super) fn empty() -> Laid {
-        Laid { height: 0.0, next: 0, items: Vec::new(), images: Vec::new(), image_bytes: 0, image_source_bytes: 0 }
+        Laid { height: 0.0, next: 0, items: Vec::new() }
     }
+
+    /// Gives `picture`, laid out before its size was known, its place now that it is `size` pixels, and moves what
+    /// is below it. Returns how far that moved what shows at `view_top`.
+    pub(super) fn resize_picture(&mut self, picture: usize, size: (u32, u32), view_top: f32) -> f32 {
+        let mut moved = 0.0;
+        for index in 0..self.items.len() {
+            let Item { bottom, kind: Kind::Image { picture: shown, rect: r }, .. } = &mut self.items[index] else { continue };
+            if *shown != picture {
+                continue;
+            }
+            let was = *bottom;
+            let (w, h) = image_place(size, r.right - r.left);
+            (r.right, r.bottom) = (r.left + w, r.top + h);
+            *bottom = r.bottom;
+            let by = r.bottom - was;
+            for (other, item) in self.items.iter_mut().enumerate() {
+                if other != index {
+                    item.make_room(was, by);
+                }
+            }
+            self.height += by;
+            if was <= view_top + moved {
+                moved += by;
+            }
+        }
+        moved
+    }
+}
+
+impl Item {
+    /// The image that ended at `below` grew by `by`: an item under it moves down, and one around it (a quote's bar)
+    /// grows with it.
+    fn make_room(&mut self, below: f32, by: f32) {
+        // Sums of the same heights in another order differ by rounding.
+        const ROUNDING: f32 = 0.01;
+        if self.bottom < below - ROUNDING {
+            return;
+        }
+        self.bottom += by;
+        let moves = self.top >= below - ROUNDING;
+        if moves {
+            self.top += by;
+        }
+        match &mut self.kind {
+            Kind::Rect { rect, .. } | Kind::Check { rect, .. } | Kind::Image { rect, .. } => {
+                rect.bottom += by;
+                if moves {
+                    rect.top += by;
+                }
+            }
+            Kind::Text { y, .. } if moves => *y += by,
+            Kind::Line { from, to, .. } if moves => {
+                from.1 += by;
+                to.1 += by;
+            }
+            Kind::Text { .. } | Kind::Line { .. } => {}
+        }
+    }
+}
+
+/// The size an image of `size` pixels takes in a column `w` DIPs wide: never enlarged.
+fn image_place((pw, ph): (u32, u32), w: f32) -> (f32, f32) {
+    let k = (w / pw as f32).min(MAX_IMAGE_H / ph as f32).min(1.0);
+    (pw as f32 * k, ph as f32 * k)
 }
 
 /// The space above a block that follows another one.
@@ -163,35 +217,11 @@ pub(super) struct Build<'a> {
     pub(super) wic: &'a IWICImagingFactory,
     pub(super) syn: Option<&'a Arc<Syntaxes>>,
     pub(super) dir: &'a Path,
-    pub(super) images: Vec<ImageSlot>,
+    pub(super) pictures: &'a mut Pictures,
     pub(super) items: Vec<Item>,
-    pub(super) image_source_bytes: u64,
     /// The searchable text the next heading, paragraph, cell, or code block is (`find::Texts`). The caller sets it
     /// to the block's first text before laying out each top-level block.
     pub(super) piece: u32,
-}
-
-/// A failed decode stays failed until the document is laid out again.
-pub(super) fn load_once<T>(state: &mut Option<Result<T>>, load: impl FnOnce() -> Result<T>) -> Result<&T> {
-    state.get_or_insert_with(load).as_ref().map_err(Clone::clone)
-}
-
-/// Decode failures stay cached; successful offscreen bitmaps release their GPU memory.
-pub(super) fn evict_offscreen<T>(state: &mut Option<Result<T>>, visible: bool) {
-    if !visible && state.as_ref().is_some_and(Result::is_ok) {
-        *state = None;
-    }
-}
-
-pub(super) fn image_size(width: u32, height: u32, want: u32, budget: u64) -> Option<(u32, u32)> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let w = want.max(1).min(width);
-    let h = (f64::from(height) * f64::from(w) / f64::from(width)).round().max(1.0) as u32;
-    let pixels = u64::from(w) * u64::from(h);
-    let bytes = pixels.checked_mul(BGRA_BYTES_PER_PIXEL)?;
-    (pixels <= IMAGE_MAX_PIXELS && bytes <= budget).then_some((w, h))
 }
 
 fn rgb(c: D2D1_COLOR_F) -> u32 {
@@ -558,71 +588,32 @@ impl Build<'_> {
     }
 
     fn image(&mut self, url: &str, alt: &str, x: f32, w: f32, y: &mut f32) -> Result<()> {
-        let frame = local_image(self.dir, url).and_then(|path| unsafe {
-            let bytes = path.metadata().ok()?.len();
-            if self.images.len() >= IMAGE_MAX_COUNT || bytes > IMAGE_SOURCE_BYTES.saturating_sub(self.image_source_bytes) {
-                return None;
-            }
-            self.image_source_bytes += bytes;
-            image::open_decoder(self.wic, &path).ok()?.GetFrame(0).ok()
-        });
-        if let Some(frame) = frame {
-            let (mut pw, mut ph) = (0, 0);
-            if unsafe { frame.GetSize(&mut pw, &mut ph) }.is_ok() && image_size(pw, ph, 1, IMAGE_CACHE_BYTES).is_some() {
-                let k = (w / pw as f32).min(MAX_IMAGE_H / ph as f32).min(1.0);
-                let (dw, dh) = (pw as f32 * k, ph as f32 * k);
-                self.images.push(ImageSlot { frame, width: pw, height: ph, bitmap: None });
+        let refused = match local_image(self.dir, url).map(|path| self.pictures.add(self.wic, path)) {
+            Some(Ok((picture, size))) => {
+                let (dw, dh) = size.map_or((w, style::MARKDOWN_IMAGE_UNREAD_H), |size| image_place(size, w));
                 let r = rect(x, *y, x + dw, *y + dh);
-                self.items.push(Item {
-                    top: r.top,
-                    bottom: r.bottom,
-                    kind: Kind::Image { slot: self.images.len() - 1, rect: r },
-                });
+                self.items.push(Item { top: r.top, bottom: r.bottom, kind: Kind::Image { picture, rect: r } });
                 *y += dh;
                 return Ok(());
             }
-        }
+            Some(Err(refused)) => refused,
+            None => Refused::Unreadable,
+        };
         let mut inl = Inline::default();
         let label = if url.starts_with("data:") {
-            "Data image omitted"
+            "Data image omitted".into()
         } else if crate::local_ref::is_remote(url) {
-            "Remote image omitted"
+            "Remote image omitted".into()
         } else {
-            "Couldn't load image"
+            refused.label()
         };
-        inl.push(&if alt.is_empty() { label.to_string() } else { format!("{label}: {alt}") });
+        inl.push(&if alt.is_empty() { label } else { format!("{label}: {alt}") });
         let s = self.body(&inl, w - 2.0 * style::IMAGE_NOTE_PAD_X, false, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let h = s.h + 2.0 * style::IMAGE_NOTE_PAD_Y;
         self.put_rect(rect(x, *y, x + w, *y + h), Some(style::RAISED), None, style::CODE_RADIUS);
         self.put_text(s, x + style::IMAGE_NOTE_PAD_X, *y + style::IMAGE_NOTE_PAD_Y, true, None);
         *y += h;
         Ok(())
-    }
-}
-
-pub(super) fn image_bitmap(
-    wic: &IWICImagingFactory,
-    dc: &ID2D1DeviceContext,
-    frame: &IWICBitmapFrameDecode,
-    width: u32,
-    height: u32,
-) -> Result<ID2D1Bitmap1> {
-    unsafe {
-        let mut source: IWICBitmapSource = frame.cast()?;
-        {
-            let scaler = wic.CreateBitmapScaler()?;
-            scaler.Initialize(&source, width, height, WICBitmapInterpolationModeHighQualityCubic)?;
-            source = scaler.cast()?;
-        }
-        source = image::to_srgb(wic, frame, source);
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: style::DIPS_PER_INCH,
-            dpiY: style::DIPS_PER_INCH,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-            ..Default::default()
-        };
-        dc.CreateBitmapFromWicBitmap(&image::to_pbgra(wic, &source)?, Some(&props))
     }
 }
 

@@ -41,7 +41,6 @@ use windows::{
             Gdi::HMONITOR,
         },
         Media::MediaFoundation::*,
-        System::Com::CoTaskMemFree,
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
@@ -505,27 +504,7 @@ pub const CODECS: [Codec; 3] = [Codec::Hevc, Codec::Av1, Codec::H264];
 /// come in Microsoft Store extensions that a PC may lack, while the encoder comes with the graphics driver either way.
 /// Needs `MFStartup` first.
 fn can_play(codec: Codec) -> Result<bool> {
-    has_decoder(codec.subtype())
-}
-
-/// The decoders a player gets: not the ones `MFT_ENUM_FLAG_ALL` adds, which only transcode or need unlocking.
-const PLAYER_DECODERS: MFT_ENUM_FLAG =
-    MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
-
-fn has_decoder(subtype: windows::core::GUID) -> Result<bool> {
-    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
-    let mut found = std::ptr::null_mut();
-    let mut count = 0;
-    // SAFETY: on success `found` is a CoTaskMem array of `count` activation objects, which this takes over: each is
-    // released by its drop, then the array is freed. On failure it stays null.
-    unsafe {
-        MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, PLAYER_DECODERS, Some(&input), None, &mut found, &mut count)?;
-        if !found.is_null() {
-            std::slice::from_raw_parts_mut(found, count as usize).iter_mut().for_each(|decoder| drop(decoder.take()));
-            CoTaskMemFree(Some(found.cast_const().cast()));
-        }
-    }
-    Ok(count > 0)
+    peep_viewer::has_video_decoder(codec.subtype())
 }
 
 /// The "Most compatible (H.264)" setting: H.264 plays on nearly every device a recording is shared with.
@@ -798,7 +777,6 @@ mod tests {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
         }
         assert!(can_play(Codec::H264).unwrap());
-        assert!(!has_decoder(windows::core::GUID::from_u128(0x6d61_6465_0000_0010_8000_00aa_0038_9b71)).unwrap());
     }
 
     #[test]

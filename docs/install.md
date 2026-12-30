@@ -70,7 +70,7 @@ virtual machine, since it replaces the copies you have installed.
 Flip uses libheif for HEIC and AVIF files, and ffmpeg for audio and video. The video previews in Peep, Scout, and Stash
 use ffmpeg too. Both are built ahead of time and attached to a release in this repository. [tools/bundles.json](../tools/bundles.json) lists the exact files with their SHA-256 hashes.
 
-The install scripts download them with the GitHub CLI (`gh`, signed in), check the hashes, and keep them in
+The install scripts download them, check the hashes, and keep them in
 `%LOCALAPPDATA%\windowsill\bundles`. To use your own build, pass `-HeifDirectory <folder>` or `-FfmpegDirectory <folder>`
 to Flip's install script. The build recipes are in [tools/libheif](../tools/libheif/README.md) and
 [tools/ffmpeg](../tools/ffmpeg/README.md).

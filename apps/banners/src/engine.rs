@@ -31,6 +31,15 @@ impl Default for EngineOptions {
         }
     }
 }
+/// A card of Banners' own, about an app rather than from it. It never joins a group, and swiping it away doesn't
+/// count toward a hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// This app's notifications are held; a click releases them.
+    Pause(GroupKey),
+    /// A click on a notification couldn't open its app; a click opens Notification Center, which still has it.
+    NotOpened,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     pub id: i64,
@@ -41,7 +50,7 @@ pub struct Card {
     pub lifetime: i64,
     pub is_expanded: bool,
     pub sender: Option<String>,
-    pub resumes: Option<GroupKey>,
+    pub own: Option<Own>,
     /// Relative-time sample for released holds and away summaries only. Frozen on hover.
     pub time_sample: Option<i64>,
 }
@@ -63,12 +72,12 @@ impl Card {
             lifetime,
             is_expanded: false,
             sender: None,
-            resumes: None,
+            own: None,
             time_sample: None,
         }
     }
     pub fn accepts(&self, n: &Notice) -> bool {
-        self.resumes.is_none()
+        self.own.is_none()
             && self.key == n.group_key
             && (n.is_filler() || Self::senders_match(self.sender.as_deref(), n.sender.as_deref()))
     }
@@ -120,7 +129,7 @@ impl Card {
 struct Pending {
     notice: Notice,
     lifetime: i64,
-    resumes: Option<GroupKey>,
+    own: Option<Own>,
 }
 #[derive(Clone, Debug)]
 struct Waiting {
@@ -165,7 +174,7 @@ pub struct BannerEngine {
     unpresented: HashSet<i64>,
     hold_until: Option<i64>,
     collapse_at: Option<i64>,
-    next_hold_notice_id: u32,
+    next_own_notice_id: u32,
     next_id: i64,
 }
 impl Default for BannerEngine {
@@ -192,7 +201,7 @@ impl BannerEngine {
             unpresented: HashSet::new(),
             hold_until: None,
             collapse_at: None,
-            next_hold_notice_id: u32::MAX,
+            next_own_notice_id: u32::MAX,
             next_id: 1,
         }
     }
@@ -307,7 +316,7 @@ impl BannerEngine {
         let item = Pending {
             notice,
             lifetime,
-            resumes: None,
+            own: None,
         };
         if let Some(hold) = self.app_holds.get_mut(&item.notice.group_key) {
             hold.items.push(item);
@@ -364,11 +373,7 @@ impl BannerEngine {
         } else {
             self.dismiss(card_id)
         };
-        if !removed
-            || !auto_hold
-            || card.resumes.is_some()
-            || self.app_holds.contains_key(&card.key)
-        {
+        if !removed || !auto_hold || card.own.is_some() || self.app_holds.contains_key(&card.key) {
             return false;
         }
         let recent = self.gestures.entry(card.key.clone()).or_default();
@@ -393,34 +398,67 @@ impl BannerEngine {
         if self.is_away {
             return;
         }
+        self.show_own(
+            &card,
+            Own::Pause(card.key.clone()),
+            (&hold_card(card.app_name(), HOLD_DURATION), ""),
+            HOLD_NOTICE_LIFETIME,
+            now,
+        );
+    }
+    /// Says on a card that a click on `card` couldn't open its app, for as long as that app's cards stay. The card
+    /// itself left at the click (design rule 6), so without this the notification would just be gone.
+    pub fn not_opened(&mut self, card: &Card, now: i64) {
+        // Back while away would mean a summary of an old click; the tray still has the line.
+        if self.is_away {
+            return;
+        }
+        let same =
+            |own: &Option<Own>, key: &GroupKey| *own == Some(Own::NotOpened) && *key == card.key;
+        self.cards.retain(|c| !same(&c.own, &c.key));
+        self.hover_queue
+            .retain(|p| !same(&p.own, &p.notice.group_key));
+        let text = (&*open_failed(card.app_name()), "See Notification Center");
+        self.show_own(card, Own::NotOpened, text, card.lifetime, now);
+    }
+    /// Shows a card of Banners' own about `card`'s app, or queues it until the pointer leaves the cards.
+    fn show_own(
+        &mut self,
+        card: &Card,
+        own: Own,
+        (title, body): (&str, &str),
+        lifetime: i64,
+        now: i64,
+    ) {
         let notice = Notice::new(
-            self.next_hold_notice_id,
+            self.next_own_notice_id,
             card.app_id(),
             card.app_name(),
-            hold_card(card.app_name(), HOLD_DURATION),
-            "",
+            title,
+            body,
             now,
             card.key.clone(),
         );
-        self.next_hold_notice_id -= 1;
-        let pause = Pending {
+        self.next_own_notice_id -= 1;
+        let item = Pending {
             notice,
-            lifetime: HOLD_NOTICE_LIFETIME,
-            resumes: Some(card.key),
+            lifetime,
+            own: Some(own),
         };
         if self.is_hovering() {
-            self.hover_queue.push(pause);
+            self.hover_queue.push(item);
         } else {
-            self.place(pause, now);
+            self.place(item, now);
         }
     }
     pub fn resume(&mut self, key: &GroupKey, now: i64) -> bool {
         if !self.app_holds.contains_key(key) {
             return false;
         }
-        self.hover_queue.retain(|p| p.resumes.as_ref() != Some(key));
+        let pause = Some(Own::Pause(key.clone()));
+        self.hover_queue.retain(|p| p.own != pause);
         let before = self.cards.len();
-        self.cards.retain(|c| c.resumes.as_ref() != Some(key));
+        self.cards.retain(|c| c.own != pause);
         if before != self.cards.len() {
             self.version += 1;
         }
@@ -620,10 +658,11 @@ impl BannerEngine {
         let queued = std::mem::take(&mut self.hover_queue);
         for item in queued {
             if !self.is_stale(&item.notice, now)
-                && item
-                    .resumes
-                    .as_ref()
-                    .is_none_or(|k| self.app_holds.contains_key(k))
+                && match &item.own {
+                    // The hold may have ended while the pointer stayed.
+                    Some(Own::Pause(key)) => self.app_holds.contains_key(key),
+                    Some(Own::NotOpened) | None => true,
+                }
             {
                 self.place(item, now);
             }
@@ -638,12 +677,12 @@ impl BannerEngine {
         if away {
             self.apply_hover_removals();
             for card in &self.cards {
-                if card.resumes.is_none() {
+                if card.own.is_none() {
                     self.held
                         .extend(card.items.iter().cloned().map(|notice| Pending {
                             notice,
                             lifetime: card.lifetime,
-                            resumes: None,
+                            own: None,
                         }));
                 }
             }
@@ -652,11 +691,11 @@ impl BannerEngine {
                     .extend(wait.card.items.iter().cloned().map(|notice| Pending {
                         notice,
                         lifetime: wait.lifetime,
-                        resumes: None,
+                        own: None,
                     }));
             }
             self.held
-                .extend(self.hover_queue.drain(..).filter(|p| p.resumes.is_none()));
+                .extend(self.hover_queue.drain(..).filter(|p| p.own.is_none()));
             self.cards.clear();
             self.waiting.clear();
             self.hover_start = None;
@@ -782,9 +821,9 @@ impl BannerEngine {
         let Pending {
             notice,
             lifetime,
-            resumes,
+            own,
         } = item;
-        if let Some(resumes) = resumes {
+        if own.is_some() {
             let mut card = Card::new(
                 self.next_id,
                 notice.group_key.clone(),
@@ -794,7 +833,7 @@ impl BannerEngine {
                 lifetime,
             );
             self.next_id += 1;
-            card.resumes = Some(resumes);
+            card.own = own;
             self.insert_top(card);
             return;
         }
@@ -881,6 +920,9 @@ impl BannerEngine {
 }
 pub fn hold_card(app: &str, duration: i64) -> String {
     format!("{app} paused for {}", seconds(duration as f64 / 1000.0))
+}
+pub fn open_failed(app: &str) -> String {
+    format!("Couldn't open {app}")
 }
 pub fn hold_tray(app: &str, remaining: i64, waiting: usize) -> String {
     format!(

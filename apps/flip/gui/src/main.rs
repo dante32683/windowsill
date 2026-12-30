@@ -12,6 +12,7 @@ mod strip_outcome;
 mod surface;
 mod theme;
 mod tip;
+mod track_finish;
 mod view;
 
 use clap::{Parser, Subcommand};
@@ -277,6 +278,7 @@ fn run() -> anyhow::Result<()> {
             })
             .collect(),
         batch: None,
+        complete: false,
     };
     let fractions = Arc::new(Mutex::new(vec![0.0; files.len()]));
 

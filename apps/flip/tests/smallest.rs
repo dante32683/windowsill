@@ -12,25 +12,17 @@ use image::{ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage};
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::Once,
 };
 
 /// Every test in this process learns into one temp file, never the user's `%LOCALAPPDATA%\Flip\learned.json`.
 fn learned_path() -> PathBuf {
-    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let dir = DIR.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        // SAFETY: the tests in this binary all set the same value, and nothing reads the environment
-        // concurrently with a write except through this same initializer.
-        unsafe {
-            std::env::set_var(
-                flip::learned::PATH_OVERRIDE,
-                dir.path().join("learned.json"),
-            )
-        };
-        dir
-    });
-    dir.path().join("learned.json")
+    static SET: Once = Once::new();
+    let path = isolate::encoding_root().join("learned.json");
+    // SAFETY: set once, and nothing reads the environment concurrently with the write except through this same
+    // initializer.
+    SET.call_once(|| unsafe { std::env::set_var(flip::learned::PATH_OVERRIDE, &path) });
+    path
 }
 
 fn engine(dir: &Path) -> Engine {

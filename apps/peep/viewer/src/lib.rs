@@ -21,6 +21,7 @@ mod bounded;
 mod capped;
 mod cert_api;
 mod certificate;
+mod codec;
 pub mod cursor;
 mod details;
 mod facts;
@@ -65,7 +66,9 @@ pub mod style;
 mod svg;
 mod table;
 mod text;
+mod travel;
 
+pub use codec::has_video_decoder;
 pub use fallback::{fit_middle, shell_icon_bitmap};
 pub use gfx::{Gfx, Renderer, brush, bytes, focus_ring, rect, snapped, text as draw_text, wide};
 pub use image::{decode_upright, fits_whole_decode};
@@ -228,9 +231,10 @@ pub trait Content {
     fn pending(&self) -> bool {
         false
     }
-    /// Starts a pending file read. The host supplies a thread-safe wake callback; the viewer owns no window.
+    /// Starts a pending file read, or asks work under way (a slow SVG's) to say when it is done. The host supplies a
+    /// thread-safe wake callback; the viewer owns no window.
     fn start_loading(&mut self, _wake: Box<dyn FnOnce() + Send>) {}
-    /// Replaces a waiting body on the UI thread, outside BeginDraw/EndDraw.
+    /// Replaces a waiting body, once its work is done, on the UI thread, outside BeginDraw/EndDraw.
     fn take_loaded(&mut self, _gfx: &Gfx) -> Option<Box<dyn Content>> {
         None
     }
@@ -481,6 +485,13 @@ pub fn failed(gfx: &Gfx, path: &Path, reason: &str) -> Box<dyn Content> {
     Box::new(fallback::Fallback::with_reason(gfx, path, Some(reason)))
 }
 
+/// The icon card for content that opened but failed to draw: a picture's missing codec shows up only there, when its
+/// pixels are read. `kind` is what the content was.
+pub fn failed_draw(gfx: &Gfx, path: &Path, kind: Kind) -> Box<dyn Content> {
+    let codec = (kind == Kind::Image).then(|| codec::missing(&gfx.wic, path)).flatten();
+    failed(gfx, path, codec.unwrap_or(failure::DRAW))
+}
+
 /// Only failures with distinct user-visible treatment get a variant. Native decoder failures
 /// keep the format's generic explanation; presentation text never controls error classification.
 #[derive(Debug)]
@@ -488,6 +499,8 @@ pub(crate) enum PreviewError {
     Native(windows::core::Error),
     PdfProtected,
     PdfEmpty,
+    /// The Store extension a picture needs is missing (`codec.rs`): the reason that names it.
+    ImageCodec(&'static str),
     SvgBusy,
     SvgTimeout,
     SvgLarge,
@@ -510,6 +523,7 @@ impl PreviewError {
         match self {
             Self::PdfProtected => failure::PDF_PROTECTED,
             Self::PdfEmpty => failure::PDF_EMPTY,
+            Self::ImageCodec(reason) => reason,
             Self::SvgBusy => failure::SVG_BUSY,
             Self::SvgTimeout => failure::SVG_TIMEOUT,
             Self::SvgLarge => failure::SVG_LARGE,
@@ -541,10 +555,11 @@ pub(crate) mod failure {
     pub const PDF: &str = "Couldn't preview PDF";
     pub const IMAGE: &str = "Couldn't preview image";
     pub const SVG: &str = "Couldn't preview SVG";
+    pub const DRAW: &str = "Couldn't show preview";
     pub const READ: &str = "Couldn't read file";
     pub const PDF_PROTECTED: &str = "Couldn't preview password-protected PDF";
     pub const PDF_EMPTY: &str = "Couldn't preview empty PDF";
-    pub const SVG_BUSY: &str = "Couldn't preview SVG: parser busy";
+    pub const SVG_BUSY: &str = "Couldn't preview SVG: another SVG is still loading";
     pub const SVG_TIMEOUT: &str = "Couldn't preview SVG: timed out";
     pub const SVG_LARGE: &str = "Couldn't preview SVG: size limit";
 }
@@ -585,8 +600,10 @@ pub fn reads_ahead(path: &Path) -> bool {
 fn open_ready(gfx: &Gfx, path: &Path) -> Box<dyn Content> {
     let kind = kind_of(path);
     let attempt: std::result::Result<Box<dyn Content>, PreviewError> = match kind {
-        Kind::Image => image::Image::open(gfx, path).map(|c| Box::new(c) as Box<dyn Content>).map_err(PreviewError::from),
-        Kind::Svg => svg::Svg::open(gfx, path).map(|c| Box::new(c) as Box<dyn Content>),
+        Kind::Image => image::Image::open(gfx, path)
+            .map(|c| Box::new(c) as Box<dyn Content>)
+            .map_err(|error| codec::missing(&gfx.wic, path).map_or_else(|| PreviewError::from(error), PreviewError::ImageCodec)),
+        Kind::Svg => svg::Svg::open(gfx, path),
         Kind::Pdf => pdf::open(gfx, path),
         Kind::Media => media::open(gfx, path).map_err(PreviewError::from),
         Kind::Markdown => {

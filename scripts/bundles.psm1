@@ -1,9 +1,9 @@
 # Resolves the native bundles that tools/bundles.json pins (libheif's DLLs, the minimal ffmpeg) into one per-user
 # cache, %LOCALAPPDATA%\windowsill\bundles\<name>-<version>, and returns the folder. docs/install.md, Native
 # bundles, explains the scheme. A cached folder is used only while every binary in it matches the manifest's
-# hash; otherwise the release asset is downloaded with `gh release download` (the repo is private, so gh's sign-in
-# reaches it), its zip hash checked before anything is unpacked, and every unpacked binary checked again before
-# the folder replaces the cached one. Nothing unverified is returned.
+# hash; otherwise the release asset is downloaded from the manifest's `url` (the public repo's bundles release, so no
+# sign-in), its zip hash checked before anything is unpacked, and every unpacked binary checked again before the
+# folder replaces the cached one. Nothing unverified is returned.
 #   Import-Module scripts\bundles.psm1; $heif = Resolve-Bundle libheif
 
 $script:Manifest = Join-Path (Split-Path $PSScriptRoot) 'tools\bundles.json'
@@ -98,19 +98,16 @@ function Resolve-Bundle {
     $folder = Join-Path $Cache "$Name-$($entry.version)"
     if (Test-BundleFolder $folder $entry) { return $folder }
 
-    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
-        throw "The $Name bundle isn't cached and GitHub CLI (gh) isn't installed. Install gh and run gh auth login, or pass the bundle's folder to the install script."
-    }
     New-Item -ItemType Directory -Force -Path $Cache | Out-Null
     $work = Join-Path $Cache ".download-$([Guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
-        $repo = (Get-Content -LiteralPath $script:Manifest -Raw | ConvertFrom-Json).repo
-        Write-Host "Downloading $($entry.asset) from $repo release $($entry.tag)."
-        & gh release download $entry.tag --repo $repo --pattern $entry.asset --dir $work
-        if ($LASTEXITCODE) { throw "gh release download failed ($LASTEXITCODE) for $($entry.asset); is gh signed in (gh auth status)?" }
         $zip = Join-Path $work $entry.asset
-        if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw "gh didn't write $($entry.asset)." }
+        Write-Host "Downloading $($entry.url)"
+        # Windows PowerShell 5.1 redraws its progress bar per chunk, which slows a large download many times over.
+        $ProgressPreference = 'SilentlyContinue'
+        try { Invoke-WebRequest -Uri $entry.url -OutFile $zip -UseBasicParsing }
+        catch { throw "The $Name bundle couldn't be downloaded from $($entry.url): $($_.Exception.Message)" }
         $hash = (Get-FileHash -LiteralPath $zip).Hash
         if ($hash -ne $entry.sha256.ToUpper()) {
             throw "$($entry.asset) has SHA-256 $hash, not the $($entry.sha256) tools/bundles.json pins; it was not unpacked."

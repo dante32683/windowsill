@@ -203,7 +203,7 @@ fn project_limits(cards: &[Card], limits: &[usize]) -> Vec<(Key, Card)> {
                     lifetime: card.lifetime,
                     is_expanded: false,
                     sender: card.sender.clone(),
-                    resumes: card.resumes.clone(),
+                    own: card.own.clone(),
                     time_sample: card.time_sample,
                 };
                 desired.push((
@@ -230,7 +230,10 @@ fn project_limits(cards: &[Card], limits: &[usize]) -> Vec<(Key, Card)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use banners::notices::{GroupKey, Notice};
+    use banners::{
+        engine::Own,
+        notices::{GroupKey, Notice},
+    };
     fn card() -> Card {
         let key = GroupKey::new("app", None);
         Card::new(
@@ -318,7 +321,7 @@ mod tests {
         card.is_expanded = true;
         card.sender = Some("Ana".into());
         card.time_sample = Some(60_000);
-        card.resumes = Some(GroupKey::new("resume", None));
+        card.own = Some(Own::Pause(GroupKey::new("resume", None)));
 
         let projected = project_limits(&[card.clone()], &[3]);
         assert_eq!(projected.len(), 3);
@@ -329,7 +332,7 @@ mod tests {
             assert_eq!(single.expires_at, card.expires_at);
             assert_eq!(single.lifetime, card.lifetime);
             assert_eq!(single.sender, card.sender);
-            assert_eq!(single.resumes, card.resumes);
+            assert_eq!(single.own, card.own);
             assert_eq!(single.time_sample, card.time_sample);
             assert!(!single.is_expanded);
             assert_eq!(single.items.len(), 1);
