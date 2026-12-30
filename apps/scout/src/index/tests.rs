@@ -343,3 +343,48 @@ fn the_switch_answers_with_the_backend_last_set() {
     switch.set(Backend::Native);
     assert_eq!(switch.backend(), Backend::Native);
 }
+
+#[test]
+fn a_single_pool_and_the_first_page_are_different_requests() {
+    #[derive(Debug)]
+    struct Route;
+    impl FileIndex for Route {
+        fn search(&self, _: &Search, _: u32, _: Order) -> Result<Pool> {
+            one("bounded", None)
+        }
+        fn search_from(&self, _: &Search, skip: u32, _: u32, _: Order) -> Result<Pool> {
+            one(&format!("page-{skip}"), None)
+        }
+    }
+    let search = parse_search("readme");
+    let single = trial_search(&Route, &Route, &search, 1, Order::Name).unwrap();
+    assert_eq!(single.files[0].path, "bounded");
+    for skip in [0, 1] {
+        let page = trial_search_from(&Route, &Route, &search, skip, 1, Order::Name).unwrap();
+        assert_eq!(page.files[0].path, format!("page-{skip}"));
+    }
+    #[derive(Debug)]
+    struct Down;
+    impl FileIndex for Down {
+        fn search(&self, search: &Search, cap: u32, order: Order) -> Result<Pool> {
+            failing(Problem::Unavailable).search(search, cap, order)
+        }
+        fn search_from(&self, search: &Search, _: u32, cap: u32, order: Order) -> Result<Pool> {
+            self.search(search, cap, order)
+        }
+    }
+    let down = Down;
+    let single = trial_search(&down, &Route, &search, 1, Order::Name).unwrap();
+    let page = trial_search_from(&down, &Route, &search, 2, 1, Order::Name).unwrap();
+    assert_eq!(single.files[0].path, "bounded");
+    assert_eq!(page.files[0].path, "page-2");
+    for answer in [single, page] {
+        assert!(matches!(
+            answer.note,
+            Some(Note::UsingEverything(IndexFailure {
+                problem: Problem::Unavailable,
+                ..
+            }))
+        ));
+    }
+}
