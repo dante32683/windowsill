@@ -1,8 +1,8 @@
 //! The arena scan (`docs/performance.md`, Query paths, 1): instead of testing every base entry's name for a name
 //! term, search each chunk's stretch of the name arena as one haystack for the term's rarest byte (`memchr`,
 //! SIMD), compare the term there, and only for a real match find the entry it lies in. The few names with
-//! non-ASCII characters are folded and tested one by one from a list. A query then verifies each candidate
-//! against its kind and other terms, so the arena only decides which entries are looked at, never what matches.
+//! non-ASCII characters are folded and tested one by one from a list. The arena verifies this one term.
+//! The caller still checks the kind, any remaining terms, removal and visibility.
 //!
 //! It relies on the base's names being packed: each base entry's name directly follows the previous entry's in
 //! `Store::names`, or shares the previous entry's bytes when the two names are equal (same offset and length),
@@ -147,7 +147,7 @@ impl Store {
         let mut next_non_ascii = non_ascii.next();
         let mut folded_before = |limit: u32, visit: &mut dyn FnMut(u32)| {
             while let Some(id) = next_non_ascii.filter(|&id| id < limit) {
-                if self.entry_name_contains(&self.entry(id), text) {
+                if self.entry_name_contains(&self.entry_undated(id), text) {
                     visit(id);
                 }
                 next_non_ascii = non_ascii.next();
