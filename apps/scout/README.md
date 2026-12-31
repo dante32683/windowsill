@@ -1,7 +1,8 @@
 # Scout
 
 Scout is a file search popup. Press Win+F, type part of a name, and press Enter to open the file. It searches its own
-index of your C: drive, which a background service keeps up to date. You can also search removable drives.
+index of your C: drive, which a background service keeps up to date. Scout doesn't search other internal drives.
+You can also turn on removable drive search.
 
 ![Scout's popup finding files named harbor](../../docs/images/scout.webp)
 
