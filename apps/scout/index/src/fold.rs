@@ -2,7 +2,7 @@
 //! `match_diacritics=0` (its defaults, and a laptop's Everything.ini). Everything uses its own folding tables;
 //! this uses Unicode lowercase plus canonical decomposition with combining marks dropped, which agrees on the
 //! Latin names this index sees but may differ on rarer scripts (see the oracle report).
-use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use unicode_normalization::char::{decompose_canonical, is_combining_mark};
 
 /// The folded form of `text`: lowercase, accents removed ("Résumé" becomes "resume").
 pub fn fold(text: &str) -> String {
@@ -19,8 +19,19 @@ pub fn fold_into(text: &str, out: &mut String) {
         out.make_ascii_lowercase();
         return;
     }
-    for c in text.nfd().filter(|&c| !is_combining_mark(c)) {
-        out.extend(c.to_lowercase());
+    // Canonical ordering only moves combining marks, which are discarded.
+    // Decompose non-ASCII scalars directly so a single accent doesn't send the
+    // rest of a long filename through the normalizer.
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            decompose_canonical(c, |part| {
+                if !is_combining_mark(part) {
+                    out.extend(part.to_lowercase());
+                }
+            });
+        }
     }
 }
 
@@ -51,6 +62,29 @@ mod tests {
         assert_eq!(fold("Résumé.PDF"), "resume.pdf");
         assert_eq!(fold("ÅNGSTRÖM"), "angstrom");
         assert_eq!(fold("Cargo.toml"), "cargo.toml");
+    }
+
+    #[test]
+    fn folding_mixed_names_agrees_with_the_normalized_reference() {
+        use unicode_normalization::UnicodeNormalization;
+        for name in [
+            "Résumé-01.DLL",
+            "e\u{301}\u{323}cole",
+            "ΑΘΉΝΑ.txt",
+            "İstanbul",
+            "한글",
+            "案内🔎.pdf",
+            "A\u{F0000}a",
+            "\u{344}\u{30a}",
+            "\u{212b}ngström",
+        ] {
+            let reference: String = name
+                .nfd()
+                .filter(|&c| !is_combining_mark(c))
+                .flat_map(char::to_lowercase)
+                .collect();
+            assert_eq!(fold(name), reference);
+        }
     }
 
     #[test]

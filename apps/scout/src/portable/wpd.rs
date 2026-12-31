@@ -328,10 +328,11 @@ pub(super) fn sources() -> Result<Sources> {
     for i in 0..DEVICES.min(count as usize) {
         match ids.get(i) {
             None => sources.partial = true,
-            Some(id) if usb_interface(&id) => {
-                if !sources.ids.iter().any(|a| a.eq_ignore_ascii_case(&id)) {
-                    sources.ids.push(id);
-                }
+            Some(id)
+                if usb_interface(&id)
+                    && !sources.ids.iter().any(|a| a.eq_ignore_ascii_case(&id)) =>
+            {
+                sources.ids.push(id);
             }
             _ => {}
         }

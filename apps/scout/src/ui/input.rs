@@ -399,6 +399,7 @@ impl Popup {
             Event::Show => self.open()?,
             Event::Reveal(token) => self.reveal(token)?,
             Event::Tick => self.tick()?,
+            Event::DrivesChanged => self.drives_changed(),
             Event::DevicesChanged => self.device_change(),
             Event::DpiChanged(dpi) => self.dpi_changed(dpi)?,
             Event::Outside => self.leave(),

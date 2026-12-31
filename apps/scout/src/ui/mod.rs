@@ -19,6 +19,7 @@ mod kept;
 mod popup;
 mod preview;
 mod preview_control;
+mod removable;
 mod render;
 mod results;
 mod scroll;
@@ -340,6 +341,8 @@ struct Popup {
     scale: f32,
     devices: devices::Devices,
     worker: QueryWorker,
+    removable: removable::Removable,
+    keep_path: Option<String>,
     history: History,
     field: Field,
     browse: browse::Browse,

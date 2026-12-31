@@ -58,11 +58,9 @@ impl Session {
                         let _com = Apartment::start(COINIT_MULTITHREADED)?;
                         let sources = Arc::new(wpd::sources()?);
                         if scan.set_sources(sources.clone()) {
-                            scan.read_sources(
-                                &sources,
-                                |id, scan| wpd::scan_one(id, scan),
-                                |scan, delay| scan.wait_for_unlock(delay),
-                            );
+                            scan.read_sources(&sources, wpd::scan_one, |scan, delay| {
+                                scan.wait_for_unlock(delay)
+                            });
                         }
                         Ok(())
                     });

@@ -22,6 +22,8 @@ pub struct Config {
     pub keep_search_seconds: i64,
     /// `"index"`: which file index answers (`"everything"`, `"trial"`, `"native"`); the native index by default.
     pub index: Backend,
+    /// Discover removable drives when the native popup is used. Never changes the service.
+    pub search_removable: bool,
     /// `"hotkey"`: the global key that toggles the popup, or None for `"none"`. Read once, when the resident starts.
     pub hotkey: Option<Chord>,
     /// Set when `"hotkey"` didn't parse and the default is in use: the sentence to log and show.
@@ -42,6 +44,7 @@ impl Default for Config {
         Self {
             keep_search_seconds: DEFAULT_KEEP_SEARCH_SECONDS,
             index: Backend::default(),
+            search_removable: false,
             hotkey: hotkey::read_setting("hotkey", None, DEFAULT_HOTKEY).chord,
             hotkey_problem: None,
             preferred_folders: None,
@@ -96,6 +99,7 @@ fn parse(value: &Value) -> Config {
     Config {
         keep_search_seconds: seconds,
         index,
+        search_removable: value.get("searchRemovable") == Some(&Value::Bool(true)),
         hotkey: hotkey.chord,
         hotkey_problem: hotkey.problem,
         preferred_folders,
@@ -146,6 +150,19 @@ pub fn ensure_settings(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removable_media_must_be_enabled_explicitly() {
+        assert!(parse(&json!({"searchRemovable":true})).search_removable);
+        for settings in [
+            json!({}),
+            json!({"searchRemovable":"true"}),
+            json!({"searchRemovable":false}),
+        ] {
+            assert!(!parse(&settings).search_removable);
+        }
+    }
+
     #[test]
     fn validates_settings_and_uses_defaults() {
         for value in [

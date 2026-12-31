@@ -3,10 +3,10 @@
 use super::{Visitor, pattern::Glob};
 use scout::{
     Candidate, Ranked,
+    media::fold,
     search::{Kind, Role, parse_search},
 };
 use std::collections::{BinaryHeap, HashMap};
-use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 // Independent ceilings on persistent storage. The driver's work queue is separate.
 const TEXT: usize = 6 * 1024 * 1024;
@@ -35,16 +35,6 @@ fn put(arena: &mut String, value: &str) -> Span {
     }
     arena.push_str(value);
     Span(start as u32, arena.len() as u32)
-}
-
-fn fold(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_ascii_lowercase();
-    }
-    text.nfd()
-        .filter(|&c| !is_combining_mark(c))
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 fn label(text: &str) -> bool {
