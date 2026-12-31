@@ -75,6 +75,8 @@ impl Popup {
         let action_worker = action_worker::ActionWorker::new(wake_endpoint.clone());
         let exists_check = exists_check::ExistsCheck::new(wake_endpoint.clone());
         let history = engine.history.clone();
+        let removable = removable::Removable::default();
+        let catalog = removable.catalog.clone();
         Self {
             host,
             hwnd,
@@ -83,10 +85,16 @@ impl Popup {
             cold_open: false,
             palette,
             scale: 0.0,
-            worker: QueryWorker::with_wake(engine, {
-                let wake = wake_endpoint.clone();
-                move || wake.post()
-            }),
+            worker: QueryWorker::with_media(
+                engine,
+                {
+                    let wake = wake_endpoint.clone();
+                    move || wake.post()
+                },
+                move || catalog.lock().unwrap().clone(),
+            ),
+            removable,
+            keep_path: None,
             wake_endpoint,
             history,
             field: Field::new(is_label),
@@ -157,6 +165,11 @@ impl Popup {
         let scope = explorer_scope::foreground_folder();
         self.prepare_search(crate::config::load());
         self.adopt_scope(scope);
+        // A retained, already-painted query stays usable while media are rediscovered.
+        if self.removable.enabled && self.searching_names() {
+            self.removable
+                .start(self.wake_endpoint.clone(), self.browse.path.as_deref());
+        }
     }
     /// Opening over an Explorer folder scopes the search to it (its chip replaces any old one). Opening anywhere
     /// else keeps the kept search's own chip: a chip lasts exactly as long as the query it belongs to
@@ -170,17 +183,24 @@ impl Popup {
     fn prepare_search(&mut self, config: crate::config::Config) {
         self.keep_search_seconds = config.keep_search_seconds;
         self.index.set(config.index);
+        self.removable.enabled =
+            config.search_removable && config.index == scout::index::Backend::Native;
         self.defender_exclusion = config.defender_exclusion_for_search;
         if config.restores(self.last_closed.map(|closed| closed.elapsed())) {
             // The hide killed a content search before it finished; the kept search runs it again.
             if self.content.interrupted() {
                 self.content.stop();
                 self.submit();
+            } else if self.painted_generation != self.generation && self.searching_names() {
+                let keep = self.keep_path.take();
+                self.submit();
+                self.keep_path = keep;
             }
             return;
         }
         self.content.stop();
         self.field.clear();
+        self.keep_path = None;
         self.browse = browse::Browse::default();
         self.rows.clear();
         self.generation = self.worker.submit("", RESULTS);
@@ -565,6 +585,15 @@ impl Popup {
         self.deck.free_kept();
         // Closing the popup kills a content search's helper (plan, "Cancelling as the user types").
         self.content.hide();
+        let media = self.removable.clear();
+        if !media.is_empty() && self.searching_names() {
+            // A retained query cannot reuse rows from an ejected drive.
+            self.keep_path = self
+                .selected_path()
+                .filter(|path| !media.contains_drive(path));
+            self.generation = self.worker.invalidate();
+            self.rows.clear();
+        }
         self.visible = false;
         self.revealing = false;
         self.reveal_token += 1;
@@ -680,7 +709,10 @@ mod tests {
         popup.painted_generation = 42;
         popup.last_closed = Some(Instant::now());
         popup.discard_graphics();
-        popup.prepare_search(crate::config::Config::default());
+        popup.prepare_search(crate::config::Config {
+            search_removable: true,
+            ..Default::default()
+        });
         assert_eq!(popup.field.text, "example");
         assert_eq!(popup.field.caret, 3);
         assert_eq!(popup.rows.len(), 12);

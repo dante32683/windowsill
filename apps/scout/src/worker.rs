@@ -31,9 +31,18 @@ impl QueryWorker {
     /// worker thread while holding the reply lock. It must be quick, must not
     /// call this worker, and must not touch thread-owned UI objects directly.
     pub fn with_wake(engine: Engine, wake_ui: impl Fn() + Send + 'static) -> Self {
+        Self::with_media(engine, wake_ui, Arc::default)
+    }
+
+    /// The snapshot is sampled once per request. No lock is held during retrieval or ranking.
+    pub fn with_media(
+        engine: Engine,
+        wake_ui: impl Fn() + Send + 'static,
+        current: impl Fn() -> Arc<crate::media::Catalog> + Send + 'static,
+    ) -> Self {
         Self::spawn(
             move |text, limit, folder, superseded| {
-                engine.query_until(text, limit, folder, superseded)
+                engine.query_with_media(text, limit, folder, superseded, &current())
             },
             wake_ui,
         )

@@ -1657,6 +1657,7 @@ dependencies = [
  "serde_json",
  "sill",
  "tempfile",
+ "unicode-normalization",
  "windows",
  "windows-core",
  "windows-future",

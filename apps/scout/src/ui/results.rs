@@ -1,9 +1,12 @@
 //! Search submission and asynchronous replies.
 use super::*;
 
+pub(super) const CHECKING_DRIVES: &str = "Searching removable drives";
+
 impl Popup {
     pub(super) fn submit(&mut self) {
         self.restore_position = None;
+        self.keep_path = None;
         if self.browse.path.is_some() && !self.field.has_context() {
             self.browse.remove(&mut self.field);
         }
@@ -14,6 +17,10 @@ impl Popup {
         ) {
             content::Mode::Name => self.content.stop(),
             other => return self.submit_content(other),
+        }
+        if self.removable.enabled && !self.field.query().trim().is_empty() {
+            self.removable
+                .start(self.wake_endpoint.clone(), self.browse.path.as_deref());
         }
         self.generation =
             self.worker
@@ -100,6 +107,16 @@ impl Popup {
                         results.truncated,
                         results.index_note.as_ref(),
                     );
+                    if self.removable.enabled && self.searching_names() {
+                        if self.removable.incomplete() && results.index_note.is_none() {
+                            self.notice = "Some removable drive results are missing".into();
+                        } else if self.rows.is_empty()
+                            && self.removable.scanning()
+                            && self.notice == "No matches"
+                        {
+                            self.notice = CHECKING_DRIVES.into();
+                        }
+                    }
                     self.error = false;
                     if self.notice.is_empty()
                         && let Some(startup) = self.startup_notice.take()
@@ -117,6 +134,11 @@ impl Popup {
                         self.selection.velocity = 0.0;
                         self.scroll.value = self.scroll.target;
                         self.scroll.velocity = 0.0;
+                    }
+                    if let Some(path) = self.keep_path.take()
+                        && let Some(i) = self.rows.iter().position(|r| r.file.path == path)
+                    {
+                        self.select(i);
                     }
                     self.result_paint = Some((reply.generation, started));
                 }
@@ -149,6 +171,10 @@ impl Popup {
             self.request_icons();
         }
         if self.visible || self.revealing {
+            // Let an in-flight native result arrive before publishing the background walk.
+            if self.removable.enabled && self.pending.is_none() {
+                self.media_ready();
+            }
             self.start_due_content();
             self.drain_content();
         }
