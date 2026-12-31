@@ -1,47 +1,58 @@
-//! Device rows have a display label and a separate opaque object identity.
-//! They never participate in shell actions, icon lookup, previews or history.
+//! A portable result is display-only. Its key is an append-only file position
+//! in this scan, never a path for shell actions, previews or history.
 use super::*;
-use crate::portable::{self, Selection, Session};
+use crate::portable::{self, Page, Session};
 
 #[derive(Default)]
 pub(super) struct Devices {
     pub(super) active: bool,
     session: Session,
-    focus: Focus,
-    objects: Vec<Selection>,
-}
-
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-enum Focus {
-    #[default]
-    Best,
-    Chosen,
-    Evicted,
-}
-
-impl Focus {
-    fn update(self, position: Option<usize>) -> (Self, usize) {
-        match (self, position) {
-            (Self::Best, _) => (Self::Best, 0),
-            (Self::Chosen, Some(index)) => (Self::Chosen, index),
-            _ => (Self::Evicted, 0),
-        }
-    }
+    chosen: bool,
+    positions: Vec<usize>,
 }
 
 impl Devices {
     pub(super) fn choose(&mut self) {
-        if self.active && !self.objects.is_empty() {
-            self.focus = Focus::Chosen;
-        }
+        self.chosen = self.active && !self.positions.is_empty();
     }
+
+    fn merge(&mut self, rows: &mut Vec<Ranked>, selected: usize, page: &mut Page) -> Option<usize> {
+        let choice = self
+            .positions
+            .get(selected)
+            .copied()
+            .filter(|_| self.chosen);
+        let selection = choice.map(|id| {
+            if let Some(index) = page.positions.iter().position(|p| *p == id) {
+                return index;
+            }
+            // Within a query the catalog only grows. If a better match pushed
+            // the selected file past the limit, reserve one slot for that file.
+            let index = selected.min(page.rows.len().saturating_sub(1));
+            page.rows.pop();
+            page.positions.pop();
+            page.rows.insert(index, rows.remove(selected));
+            page.positions.insert(index, id);
+            index
+        });
+        *rows = std::mem::take(&mut page.rows);
+        self.positions = std::mem::take(&mut page.positions);
+        selection
+    }
+}
+
+fn ready_page(
+    pressed: Option<usize>,
+    take: impl FnOnce() -> Option<(u64, Page)>,
+) -> Option<(u64, Page)> {
+    if pressed.is_some() { None } else { take() }
 }
 
 impl Popup {
     fn clear_device_rows(&mut self) {
         self.rows.clear();
-        self.devices.objects.clear();
-        self.devices.focus = Focus::Best;
+        self.devices.positions.clear();
+        self.devices.chosen = false;
         self.pressed = None;
         self.hover = None;
         self.selected = 0;
@@ -62,11 +73,17 @@ impl Popup {
         }
     }
 
-    pub(super) fn device_change(&mut self) {
+    pub(super) fn device_change(&self) {
+        if self.devices.active {
+            let wake = self.wake_endpoint.clone();
+            self.devices.session.check_devices(move || wake.post());
+        }
+    }
+
+    pub(super) fn refresh_devices(&mut self) {
         if self.devices.active {
             self.devices.session.close();
-            self.clear_device_rows();
-            self.notice = "Devices changed · edit to refresh".into();
+            self.submit();
         }
     }
 
@@ -109,79 +126,97 @@ impl Popup {
     }
 
     pub(super) fn drain_devices(&mut self) {
-        let Some((generation, page)) = self.devices.session.take() else {
+        if self.devices.session.devices_changed() {
+            self.refresh_devices();
+            return;
+        }
+        // Leave the latest page queued until mouse-up or capture loss. The
+        // highlighted row cannot change under a button that is still down.
+        let Some((generation, mut page)) = ready_page(self.pressed, || self.devices.session.take())
+        else {
             return;
         };
         if generation != self.generation {
             return;
         }
-        let selected = self
-            .devices
-            .objects
-            .get(self.selected)
-            .filter(|_| self.devices.focus == Focus::Chosen)
-            .and_then(|old| page.objects.iter().position(|o| o.same_object(old)));
-        // A new batch may have inserted a better match above the pressed row.
-        self.pressed = None;
-        self.hover = None;
-        self.rows = page.rows;
-        self.devices.objects = page.objects;
+        let selected = self.devices.merge(&mut self.rows, self.selected, &mut page);
         self.painted_generation = generation;
-        let (focus, index) = self.devices.focus.update(selected);
-        self.select(index);
-        self.devices.focus = focus;
-        self.notice = if focus == Focus::Evicted {
-            "List changed · select a file again".into()
+        if let Some(index) = selected {
+            self.select(index);
+        }
+        self.hover = self.row_at(self.mouse.0, self.mouse.1);
+        self.notice = if page.waiting {
+            "Waiting for files · unlock device or press F5".into()
         } else if !page.complete {
             format!("Reading devices… · {} found", page.matches)
         } else if page.partial && self.rows.is_empty() {
-            "Partial scan · unlock device or allow access".into()
+            "Unlock device or allow access · F5 to refresh".into()
         } else if page.devices == 0 {
-            "Connect and unlock a USB phone or camera".into()
+            "Connect and unlock a USB phone or camera · F5 to refresh".into()
         } else if self.rows.is_empty() {
-            "No matching files on device".into()
+            "No matching files on device · F5 to refresh".into()
         } else {
             let status = if page.partial { "Partial · " } else { "" };
-            let count = if page.matches > RESULTS {
-                format!("{RESULTS} of {} · ", page.matches)
-            } else {
-                String::new()
-            };
-            format!("{status}{count}Enter to save a copy")
+            format!(
+                "{status}{} of {} · Search only · F5 to refresh",
+                self.rows.len(),
+                page.matches
+            )
         };
-        self.dirty = true;
-    }
-
-    pub(super) fn device_action(&mut self, action: Action) {
-        if !matches!(action, Action::Open) || self.painted_generation != self.generation {
-            return;
-        }
-        if self.devices.focus == Focus::Evicted {
-            self.notice = "List changed · select a file again".into();
-            self.dirty = true;
-            return;
-        }
-        let Some(file) = self.devices.objects.get(self.selected) else {
-            return;
-        };
-        if !file.can_copy() {
-            self.notice = "Device lacks a stable file ID or size".into();
-        } else if portable::save_copy(file.clone()).is_err() {
-            self.notice = "Couldn’t start copy".into();
-        }
         self.dirty = true;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Focus;
+    use super::*;
+
+    fn batch(ids: &[usize]) -> Page {
+        let mut page = Page::default();
+        for &id in ids {
+            page.positions.push(id);
+            page.rows.push(Ranked {
+                file: scout::Candidate {
+                    path: "Camera\\same.jpg".into(),
+                    name: "same.jpg".into(),
+                    modified: None,
+                    attributes: 0,
+                    run_count: 0,
+                },
+                score: Default::default(),
+                line: None,
+            });
+        }
+        page
+    }
+
     #[test]
-    fn progressive_reordering_keeps_an_explicit_choice_even_at_zero() {
-        assert_eq!(Focus::Best.update(Some(9)), (Focus::Best, 0));
-        assert_eq!(Focus::Chosen.update(Some(0)), (Focus::Chosen, 0));
-        assert_eq!(Focus::Chosen.update(Some(9)), (Focus::Chosen, 9));
-        assert_eq!(Focus::Chosen.update(None), (Focus::Evicted, 0));
-        assert_eq!(Focus::Evicted.update(Some(0)), (Focus::Evicted, 0));
+    fn a_held_click_defers_the_latest_page_until_release() {
+        let mut calls = 0;
+        let mut take = || {
+            calls += 1;
+            Some((9, batch(&[2, 0, 1])))
+        };
+        assert!(ready_page(Some(1), &mut take).is_none());
+        let (generation, page) = ready_page(None, &mut take).unwrap();
+        assert_eq!(generation, 9);
+        assert_eq!(page.positions, [2, 0, 1]);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn reordering_and_eviction_keep_the_selected_file_even_with_identical_labels() {
+        let mut devices = Devices {
+            active: true,
+            ..Devices::default()
+        };
+        let mut rows = Vec::new();
+        assert_eq!(devices.merge(&mut rows, 0, &mut batch(&[1, 2])), None);
+        devices.choose();
+        assert_eq!(devices.merge(&mut rows, 0, &mut batch(&[3, 1, 2])), Some(1));
+        assert_eq!(devices.merge(&mut rows, 1, &mut batch(&[4, 3, 2])), Some(1));
+        assert_eq!(devices.positions, [4, 1, 3]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(devices.merge(&mut rows, 1, &mut batch(&[1, 2, 4])), Some(0));
     }
 }

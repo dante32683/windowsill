@@ -51,7 +51,6 @@ impl Popup {
     /// Starts `action` on the selected row's file (`action_on`).
     pub(super) fn action(&mut self, action: Action) -> Result<()> {
         if self.devices.active {
-            self.device_action(action);
             return Ok(());
         }
         let Some(path) = self.selected_path() else {
@@ -534,6 +533,7 @@ impl Popup {
                     },
                     VK_APPS => self.menu(false, None)?,
                     VK_F10 if shift => self.menu(false, None)?,
+                    VK_F5 if self.devices.active => self.refresh_devices(),
                     VK_TAB => self.toggle_preview(),
                     VK_M if ctrl => self.menu(true, Some(MORE_MENU_ANCHOR))?,
                     _ => {}
@@ -627,6 +627,9 @@ impl Popup {
             Event::CancelPress => {
                 self.pressed = None;
                 self.more_pressed = false;
+                if self.devices.active {
+                    self.drain_devices();
+                }
                 self.dirty = true;
             }
             Event::Release(x, y) => {
@@ -639,6 +642,9 @@ impl Popup {
                 } else if pressed == Some(0) && self.offer_at(x, y) {
                     self.accept_content_offer();
                     self.submit();
+                }
+                if self.devices.active {
+                    self.drain_devices();
                 }
                 self.dirty = true;
             }

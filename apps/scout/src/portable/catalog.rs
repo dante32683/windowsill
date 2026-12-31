@@ -1,6 +1,6 @@
 //! One transient, read-only snapshot. Intern the parent once and keep offsets
 //! into contiguous UTF-8 storage. No per-file strings survive enumeration.
-use super::{Selection, Visitor, pattern::Glob};
+use super::{Visitor, pattern::Glob};
 use scout::{
     Candidate, Ranked,
     search::{Kind, Role, parse_search},
@@ -63,18 +63,15 @@ struct Name {
 }
 
 /// A fixed record for the hot loop. The arena holds the folded basename
-/// first, then its original spelling only when different, then the two IDs.
-/// Only a selected row needs the original name or any device identity.
+/// first, then its original spelling only when different. The append-only file
+/// index identifies a result across batches of this scan, even for identical labels.
 struct File {
     start: u32,
     folded_len: u16,
     original_len: u16,
-    id_len: u16,
-    persistent_len: u16,
     size: u64,
     size_known: bool,
     parent: u16,
-    device: u8,
 }
 
 impl File {
@@ -83,16 +80,12 @@ impl File {
         &arena[start..start + self.folded_len as usize]
     }
 
-    fn details<'a>(&self, arena: &'a str) -> (&'a str, &'a str, &'a str) {
-        let tail = &arena[self.start as usize + self.folded_len as usize..];
-        let (original, tail) = tail.split_at(self.original_len as usize);
-        let (id, tail) = tail.split_at(self.id_len as usize);
-        let name = if original.is_empty() {
-            self.folded(arena)
-        } else {
-            original
-        };
-        (name, id, &tail[..self.persistent_len as usize])
+    fn name<'a>(&self, arena: &'a str) -> &'a str {
+        if self.original_len == 0 {
+            return self.folded(arena);
+        }
+        let start = self.start as usize + self.folded_len as usize;
+        &arena[start..start + self.original_len as usize]
     }
 
     fn size(&self) -> Option<u64> {
@@ -103,32 +96,66 @@ impl File {
 #[derive(Default)]
 pub(super) struct Catalog {
     text: String,
-    devices: Vec<Span>,
+    devices: usize,
     folders: Vec<Name>,
     // Cleared between devices. WPD object IDs are only unique within a device.
     parents: HashMap<Box<str>, u16>,
     files: Vec<File>,
     partial: bool,
     full: bool,
+    pub(super) waiting: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Page {
     pub(crate) rows: Vec<Ranked>,
-    pub(crate) objects: Vec<Selection>,
+    pub(crate) positions: Vec<usize>,
     pub(crate) matches: usize,
     pub(crate) devices: usize,
     pub(crate) partial: bool,
     pub(crate) unsupported: bool,
     pub(crate) complete: bool,
+    pub(crate) waiting: bool,
+}
+
+pub(super) struct Checkpoint {
+    files: usize,
+    devices: usize,
+    folders: usize,
+    bytes: usize,
+    partial: bool,
 }
 
 impl Catalog {
+    pub(super) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            files: self.len(),
+            devices: self.devices,
+            folders: self.folders.len(),
+            bytes: self.text.len(),
+            partial: self.partial,
+        }
+    }
+
+    // A locked phone may expose a storage root but no files. Discard just
+    // that attempt so retries cannot duplicate folders or eat the arena.
+    pub(super) fn retry_empty(&mut self, start: Checkpoint) -> bool {
+        if self.len() != start.files || self.full {
+            return false;
+        }
+        self.parents.clear();
+        self.devices = start.devices;
+        self.folders.truncate(start.folders);
+        self.text.truncate(start.bytes);
+        self.partial = start.partial;
+        true
+    }
+
     pub(super) fn len(&self) -> usize {
         self.files.len()
     }
     pub(super) fn devices(&self) -> usize {
-        self.devices.len()
+        self.devices
     }
 
     pub(super) fn finish(&mut self) {
@@ -173,6 +200,7 @@ impl Catalog {
         let mut search = parse_search(text);
         let mut page = Page {
             devices: self.devices(),
+            waiting: self.waiting,
             partial: self.partial,
             unsupported: search.since.is_some() || matches!(search.kind, Some(Kind::Folders)),
             ..Page::default()
@@ -264,12 +292,10 @@ impl Catalog {
                 *worst = key;
             }
         }
-        // A page can include many files from one device with a long interface ID.
-        let mut ids: Vec<Option<std::sync::Arc<str>>> = vec![None; self.devices()];
         for (_, _, _, i) in best.into_sorted_vec() {
             let file = &self.files[i];
             let parent = self.folders[file.parent as usize].raw.get(&self.text);
-            let (name, id, persistent) = file.details(&self.text);
+            let name = file.name(&self.text);
             page.rows.push(Ranked {
                 file: Candidate {
                     path: format!("{parent}\\{name}"),
@@ -281,30 +307,20 @@ impl Catalog {
                 score: Default::default(),
                 line: None,
             });
-            page.objects.push(Selection {
-                pnp_id: ids[file.device as usize]
-                    .get_or_insert_with(|| {
-                        self.devices[file.device as usize].get(&self.text).into()
-                    })
-                    .clone(),
-                id: id.into(),
-                name: name.into(),
-                size: file.size(),
-                persistent_id: (!persistent.is_empty()).then(|| persistent.into()),
-            });
+            page.positions.push(i);
         }
         page
     }
 }
 
 impl Visitor for Catalog {
-    fn device(&mut self, pnp: &str, name: &str) -> bool {
+    fn device(&mut self, _pnp: &str, name: &str) -> bool {
         self.parents.clear();
-        if self.devices.len() == 64 || !self.room(pnp.len()) {
+        if self.devices == super::wpd::DEVICES {
             self.partial = true;
             return false;
         }
-        self.devices.push(put(&mut self.text, pnp));
+        self.devices += 1;
         self.add_folder("DEVICE", if label(name) { name } else { "Portable device" })
     }
 
@@ -315,7 +331,6 @@ impl Visitor for Catalog {
         name: &str,
         folder: bool,
         size: Option<u64>,
-        persistent: Option<&str>,
     ) -> bool {
         let Some(&parent) = self.parents.get(parent) else {
             self.partial = true;
@@ -329,10 +344,9 @@ impl Visitor for Catalog {
         if folder {
             return self.add_folder(id, &format!("{dir}\\{name}"));
         }
-        let persistent = persistent.unwrap_or("");
         let folded = fold(name);
         let original = if name == folded { "" } else { name };
-        let fields = [folded.as_str(), original, id, persistent];
+        let fields = [folded.as_str(), original];
         if fields.iter().any(|s| s.len() > u16::MAX as usize) {
             self.partial = true;
             return true;
@@ -347,11 +361,8 @@ impl Visitor for Catalog {
         self.files.push(File {
             start,
             parent,
-            device: (self.devices.len() - 1) as u8,
             folded_len: folded.len() as u16,
             original_len: original.len() as u16,
-            id_len: id.len() as u16,
-            persistent_len: persistent.len() as u16,
             size: size.unwrap_or_default(),
             size_known: size.is_some(),
         });
@@ -373,14 +384,14 @@ mod tests {
     fn sample() -> Catalog {
         let mut c = Catalog::default();
         assert!(c.device("usb1", "Phone"));
-        assert!(c.item("1", "DEVICE", "DCIM", true, None, None));
-        assert!(c.item("2", "1", "Café.JPG", false, Some(4500), Some("first")));
-        assert!(c.item("3", "1", "camera.mov", false, Some(1), None));
-        assert!(c.item("4", "1", "manual.txt", false, None, Some("id")));
+        assert!(c.item("1", "DEVICE", "DCIM", true, None));
+        assert!(c.item("2", "1", "Café.JPG", false, Some(4500)));
+        assert!(c.item("3", "1", "camera.mov", false, Some(1)));
+        assert!(c.item("4", "1", "manual.txt", false, None));
         assert!(c.device("usb2", "Camera"));
-        assert!(c.item("1", "DEVICE", "SD", true, None, None));
-        assert!(c.item("2", "1", "CAFE.jpg", false, Some(1350), Some("second")));
-        assert!(c.item("3", "1", "sub-cafe.jpg", false, Some(512), Some("third")));
+        assert!(c.item("1", "DEVICE", "SD", true, None));
+        assert!(c.item("2", "1", "CAFE.jpg", false, Some(1350)));
+        assert!(c.item("3", "1", "sub-cafe.jpg", false, Some(512)));
         c.finish();
         c
     }
@@ -415,15 +426,11 @@ mod tests {
         let page = c.search("cafe.jpg", 2);
         assert_eq!(page.matches, 3);
         assert_eq!(page.rows.len(), 2);
-        assert_eq!(page.objects.len(), 2);
+        assert_eq!(page.positions.len(), 2);
         assert_eq!(page.rows[0].file.path, "Camera\\SD\\CAFE.jpg");
         assert_eq!(page.rows[1].file.path, "Phone\\DCIM\\Café.JPG");
-        assert_eq!(page.objects[0].persistent_id.as_deref(), Some("second"));
-        assert_eq!(page.objects[0].id, page.objects[1].id);
-        assert!(!page.objects[0].same_object(&page.objects[1]));
-        assert!(page.objects.iter().all(Selection::can_copy));
-        assert!(!c.search("manual", 1).objects[0].can_copy());
-        assert!(!c.search("camera.mov", 1).objects[0].can_copy());
+        assert_ne!(page.positions[0], page.positions[1]);
+        assert_eq!(page.positions[1], c.search("dcim cafe", 1).positions[0]);
         assert_eq!(c.search("*", 0).matches, 5);
         assert!(c.search("*", 0).rows.is_empty());
     }
@@ -442,55 +449,33 @@ mod tests {
             "f:ads",
             "a\u{202e}b",
         ] {
-            assert!(c.item("x", "DEVICE", name, false, None, None));
+            assert!(c.item("x", "DEVICE", name, false, None));
         }
-        c.item("y", "absent", "anything", false, None, None);
+        c.item("y", "absent", "anything", false, None);
         assert_eq!(c.len(), 0);
         assert!(c.search("*", 1).partial);
     }
 
     #[test]
-    fn packed_fields_preserve_utf8_sizes_and_identity() {
+    fn packed_fields_preserve_utf8_sizes_and_do_not_retain_transfer_ids() {
         let mut c = Catalog::default();
         c.device("usb", "Camera");
-        c.item(
-            "id-界",
-            "DEVICE",
-            "Å界.jpg",
-            false,
-            Some(u64::MAX),
-            Some("🔑"),
-        );
-        c.item("n", "DEVICE", "plain", false, None, None);
-        c.item("m", "DEVICE", "bad", false, None, Some(&"q".repeat(65_536)));
+        c.item("opaque", "DEVICE", "Å界.jpg", false, Some(u64::MAX));
+        c.item("n", "DEVICE", "plain", false, None);
         c.finish();
-        let a = c.search("a界", 1);
-        assert!(a.partial);
-        assert_eq!(a.objects[0].name, "Å界.jpg");
-        assert_eq!(a.objects[0].id, "id-界");
-        assert_eq!(a.objects[0].persistent_id.as_deref(), Some("🔑"));
-        assert_eq!(a.objects[0].size, Some(u64::MAX));
-        let b = c.search("plain", 1);
-        assert_eq!(b.objects[0].name, "plain");
-        assert_eq!(b.objects[0].size, None);
-        assert!(b.objects[0].persistent_id.is_none());
-        assert_eq!(c.len(), 2);
+        assert_eq!(c.search("a界", 1).rows[0].file.name, "Å界.jpg");
+        assert_eq!(c.files[0].size(), Some(u64::MAX));
+        assert_eq!(c.files[1].size(), None);
+        assert!(!c.text.contains("opaque"));
     }
 
     #[test]
     fn excessive_metadata_stops_without_exceeding_the_arena() {
         let mut c = Catalog::default();
         c.device("usb", "Device");
-        let large = "p".repeat(8192);
+        let large = "P".repeat(MAX_NAME);
         for i in 0..FILES {
-            if !c.item(
-                &i.to_string(),
-                "DEVICE",
-                "photo.jpg",
-                false,
-                Some(2),
-                Some(&large),
-            ) {
+            if !c.item(&i.to_string(), "DEVICE", &large, false, Some(2)) {
                 break;
             }
         }
@@ -505,9 +490,9 @@ mod tests {
         let mut c = Catalog::default();
         c.device("usb", "Device");
         for i in 0..FILES {
-            assert!(c.item(&i.to_string(), "DEVICE", "photo.jpg", false, Some(1), None));
+            assert!(c.item(&i.to_string(), "DEVICE", "photo.jpg", false, Some(1)));
         }
-        assert!(!c.item("extra", "DEVICE", "photo.jpg", false, Some(1), None));
+        assert!(!c.item("extra", "DEVICE", "photo.jpg", false, Some(1)));
         c.finish();
         let page = c.search("*", 100);
         assert_eq!(page.matches, FILES);

@@ -27,14 +27,14 @@ What you can search depends on what Windows exposes. On iPhone this generally me
 
 - In Win+F, type `device: *.jpg`, `device: DCIM IMG_` or `device: *`. The first 100 matches appear as Scout reads names.
 - Use a file type, `size:`, `-word` or a wildcard to narrow results. Folders, date filters and file contents are unavailable.
-- Press Enter or click a result to **save a copy** in a new file on a local disk. Scout checks the device file's identity and size.
-  Some devices omit those details. Their files are searchable but cannot be copied with Scout.
-- Close the popup to discard the list. A device change clears the results. Edit the search to refresh them.
+- Device results are search only. Use the arrow keys or click to select a file. Scout keeps the selection as new results arrive.
+- If a connected phone exposes no files, Scout retries while the search stays open. Press F5 after unlocking or to refresh any device search.
+- Connecting or disconnecting a USB phone or camera refreshes the list. Close the popup to discard it.
 - In a terminal, run `scout.com devices "*.jpg"`. Add `--count` for totals without device or file names.
 
 Only an explicit device search starts discovery. Scout reads metadata in the background and keeps a bounded snapshot in RAM.
 Large, locked or inaccessible collections can return partial results. The service and search history never receive this list.
-Connecting a device does not automatically copy files, and Scout never writes to a phone or camera.
+Scout reads names and metadata only. Device files cannot be opened, previewed or copied from the popup.
 
 ## Install
 

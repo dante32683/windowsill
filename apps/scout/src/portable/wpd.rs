@@ -19,7 +19,7 @@ const ROOT: &str = "DEVICE"; // WPD_DEVICE_OBJECT_ID in PortableDevice.h.
 // A batch keeps only a handful of driver-allocated IDs alive during property queries.
 const BATCH: usize = 32;
 // Local WPD interfaces, including non-USB ones. Bound allocations on a corrupt count.
-const DEVICES: usize = 64;
+pub(super) const DEVICES: usize = 64;
 // Defensive limits even if a driver repeats invalid IDs or returns unusually long strings.
 const MAX_UNITS: usize = 4096;
 const MAX_OBJECTS: usize = 32 * 1024;
@@ -82,7 +82,6 @@ fn object_keys() -> Result<IPortableDeviceKeyCollection> {
         WPD_OBJECT_NAME,
         WPD_STORAGE_DESCRIPTION,
         WPD_OBJECT_SIZE,
-        WPD_OBJECT_PERSISTENT_UNIQUE_ID,
     ])
 }
 
@@ -159,18 +158,10 @@ fn close(device: &IPortableDevice) {
     let _ = unsafe { device.Close() };
 }
 
-/// Reopen only for a user-initiated copy. The caller closes the session.
-pub(super) fn connect(pnp_id: &str) -> Result<IPortableDevice> {
-    open_usb(pnp_id)
-        .map(|(device, _)| device)
-        .map_err(|_| anyhow!("Couldn't open the portable device for reading"))
-}
-
-pub(super) struct Metadata {
-    pub(super) name: String,
-    pub(super) folder: bool,
-    pub(super) size: Option<u64>,
-    pub(super) persistent_id: Option<String>,
+struct Metadata {
+    name: String,
+    folder: bool,
+    size: Option<u64>,
     storage: bool,
 }
 
@@ -212,22 +203,7 @@ fn read(
         folder,
         storage,
         size: if folder { None } else { size },
-        persistent_id: text(&values, &WPD_OBJECT_PERSISTENT_UNIQUE_ID),
     }))
-}
-
-pub(super) fn metadata(device: &IPortableDevice, id: &str) -> Result<Metadata> {
-    ensure!(
-        !id.is_empty() && !id.contains('\0') && id.len() <= MAX_UNITS * 3,
-        "Invalid object ID"
-    );
-    // SAFETY: device is open on this apartment and used only for the property lookup.
-    let props = unsafe { device.Content().and_then(|content| content.Properties()) }
-        .map_err(|_| anyhow!("Couldn't read the portable device"))?;
-    read(&props, &object_keys()?, id)
-        .ok()
-        .flatten()
-        .ok_or_else(|| anyhow!("Portable item unavailable"))
 }
 
 fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
@@ -302,14 +278,7 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
                 // return a different WPD_OBJECT_PARENT_ID for every album.
                 // Keep the enumerated edge and never follow a reported parent.
                 found_storage |= item.storage;
-                if !visitor.item(
-                    &id,
-                    &parent,
-                    &item.name,
-                    item.folder,
-                    item.size,
-                    item.persistent_id.as_deref(),
-                ) {
+                if !visitor.item(&id, &parent, &item.name, item.folder, item.size) {
                     return Ok(false);
                 }
                 if item.folder {
@@ -334,10 +303,15 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn scan(visitor: &mut impl Visitor) -> Result<()> {
-    if visitor.stopped() {
-        return Ok(());
-    }
+/// Only compare the USB interfaces Scout would actually open. Windows can send
+/// the same notification for a monitor, a drive letter or a phone.
+#[derive(Default)]
+pub(super) struct Sources {
+    pub(super) ids: Vec<String>,
+    pub(super) partial: bool,
+}
+
+pub(super) fn sources() -> Result<Sources> {
     // SAFETY: a fresh manager snapshots connected public WPD interfaces on the caller's MTA.
     let manager: IPortableDeviceManager =
         unsafe { CoCreateInstance(&PortableDeviceManager, None, CLSCTX_INPROC_SERVER) }
@@ -347,37 +321,60 @@ pub(super) fn scan(visitor: &mut impl Visitor) -> Result<()> {
     // SAFETY: count is the actual array capacity. Strings owns even partial outputs.
     unsafe { manager.GetDevices(ids.0.as_mut_ptr(), &mut count) }
         .map_err(|_| anyhow!("Couldn't list portable devices"))?;
-    if count as usize > DEVICES {
-        visitor.partial();
-    }
+    let mut sources = Sources {
+        ids: Vec::new(),
+        partial: count as usize > DEVICES,
+    };
     for i in 0..DEVICES.min(count as usize) {
-        if visitor.stopped() {
-            break;
-        }
-        let Some(id) = ids.get(i) else {
-            visitor.partial();
-            continue;
-        };
-        if !usb_interface(&id) {
-            continue;
-        }
-        let Ok((device, name)) = open_usb(&id) else {
-            visitor.partial();
-            continue;
-        };
-        let result = if visitor.device(&id, &name) {
-            walk(&device, visitor)
-        } else {
-            Ok(false)
-        };
-        close(&device);
-        match result {
-            Ok(false) => break,
-            Ok(true) => {}
-            Err(_) => visitor.partial(),
+        match ids.get(i) {
+            None => sources.partial = true,
+            Some(id) if usb_interface(&id) => {
+                if !sources.ids.iter().any(|a| a.eq_ignore_ascii_case(&id)) {
+                    sources.ids.push(id);
+                }
+            }
+            _ => {}
         }
     }
-    Ok(())
+    Ok(sources)
+}
+
+impl Sources {
+    pub(super) fn same_devices(&self, other: &Self) -> bool {
+        self.ids.len() == other.ids.len()
+            && self
+                .ids
+                .iter()
+                .all(|a| other.ids.iter().any(|b| a.eq_ignore_ascii_case(b)))
+    }
+
+    pub(super) fn scan(&self, visitor: &mut impl Visitor) {
+        if self.partial {
+            visitor.partial();
+        }
+        for id in &self.ids {
+            if visitor.stopped() || !scan_one(id, visitor) {
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn scan_one(id: &str, visitor: &mut impl Visitor) -> bool {
+    let Ok((device, name)) = open_usb(id) else {
+        visitor.partial();
+        return true;
+    };
+    let result = if visitor.device(id, &name) {
+        walk(&device, visitor)
+    } else {
+        Ok(false)
+    };
+    close(&device);
+    result.unwrap_or_else(|_| {
+        visitor.partial();
+        true
+    })
 }
 
 #[cfg(test)]
