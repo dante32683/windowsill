@@ -194,7 +194,9 @@ pub fn trial_search(
     cap: u32,
     order: Order,
 ) -> Result<Pool> {
-    trial_search_from(native, everything, search, 0, cap, order)
+    fallback(native.search(search, cap, order), || {
+        everything.search(search, cap, order)
+    })
 }
 
 /// `trial_search` for the page after the first `skip` matches. Each page decides on its own, so a service that
@@ -207,7 +209,13 @@ pub fn trial_search_from(
     cap: u32,
     order: Order,
 ) -> Result<Pool> {
-    let failure = match native.search_from(search, skip, cap, order) {
+    fallback(native.search_from(search, skip, cap, order), || {
+        everything.search_from(search, skip, cap, order)
+    })
+}
+
+fn fallback(answer: Result<Pool>, other: impl FnOnce() -> Result<Pool>) -> Result<Pool> {
+    let failure = match answer {
         Ok(pool) if pool.note != Some(Note::MayBeStale) => return Ok(pool),
         Ok(_) => IndexFailure {
             problem: Problem::Stale,
@@ -221,7 +229,7 @@ pub fn trial_search_from(
             },
         },
     };
-    let mut pool = everything.search_from(search, skip, cap, order)?;
+    let mut pool = other()?;
     pool.note = Some(Note::UsingEverything(failure));
     Ok(pool)
 }
@@ -331,7 +339,13 @@ pub use native::{Native, Switch, failure};
 #[cfg(windows)]
 mod native {
     use super::*;
-    use protocol::{BUILDING_MESSAGE, Client, ClientError, ErrorCode, PIPE_NAME, QUERY_DEADLINE};
+    #[cfg(test)]
+    mod dispatch;
+    #[cfg(test)]
+    use dispatch::Client;
+    #[cfg(not(test))]
+    use protocol::Client;
+    use protocol::{BUILDING_MESSAGE, ClientError, ErrorCode, PIPE_NAME, QUERY_DEADLINE};
     use std::sync::{
         Mutex,
         atomic::{AtomicU8, Ordering},
@@ -377,7 +391,11 @@ mod native {
 
     impl FileIndex for Native {
         fn search(&self, search: &Search, cap: u32, order: Order) -> Result<Pool> {
-            self.search_from(search, 0, cap, order)
+            // A single pool never asks for a continuation. SEARCH_FROM collects and may
+            // cache every visible match, even when the caller needs only the top few.
+            self.request(&request(search, cap, order))
+                .map(pool)
+                .map_err(|error| failure(&error).into())
         }
 
         fn search_from(&self, search: &Search, skip: u32, cap: u32, order: Order) -> Result<Pool> {
@@ -446,7 +464,11 @@ mod native {
 
     impl FileIndex for Switch {
         fn search(&self, search: &Search, cap: u32, order: Order) -> Result<Pool> {
-            self.search_from(search, 0, cap, order)
+            match self.backend() {
+                Backend::Everything => self.everything.search(search, cap, order),
+                Backend::Native => self.native.search(search, cap, order),
+                Backend::Trial => trial_search(&self.native, &self.everything, search, cap, order),
+            }
         }
 
         fn search_from(&self, search: &Search, skip: u32, cap: u32, order: Order) -> Result<Pool> {
