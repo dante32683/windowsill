@@ -43,6 +43,7 @@ What you can search depends on what Windows exposes. On iPhone this generally me
 
 - In Win+F, type `device: *.jpg`, `device: DCIM IMG_` or `device: *`. The first 100 matches appear as Scout reads names.
 - Use a file type, `size:`, `-word` or a wildcard to narrow results. Folders, date filters and file contents are unavailable.
+- Scout skips `Android/data` and `Android/obb` at the root of each device storage area so large app folders don't use up the scan limit. It still searches `Android/media`.
 - Device results are search only. Use the arrow keys or click to select a file. Scout keeps the selection as new results arrive.
 - If a connected phone exposes no files, Scout retries while the search stays open. Press F5 after unlocking or to refresh any device search.
 - Connecting or disconnecting a USB phone or camera refreshes the list. Close the popup to discard it.

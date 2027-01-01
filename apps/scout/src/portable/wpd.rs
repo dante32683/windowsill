@@ -206,6 +206,34 @@ fn read(
     }))
 }
 
+// WPD IDs are opaque. Recognize Android's layout from the enumerated storage
+// root so a nested folder like Documents/Android/data stays searchable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Location {
+    Storage,
+    Android,
+    Other,
+}
+
+impl Location {
+    fn child(self, item: &Metadata) -> Option<Self> {
+        if item.storage {
+            return Some(Self::Storage);
+        }
+        if item.folder {
+            if self == Self::Storage && item.name.eq_ignore_ascii_case("Android") {
+                return Some(Self::Android);
+            }
+            if self == Self::Android
+                && (item.name.eq_ignore_ascii_case("data") || item.name.eq_ignore_ascii_case("obb"))
+            {
+                return None;
+            }
+        }
+        Some(Self::Other)
+    }
+}
+
 fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
     let wanted = object_keys()?;
     // SAFETY: both interfaces remain on the opening worker and drop before Close.
@@ -214,14 +242,14 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
         let props = content.Properties()?;
         (content, props)
     };
-    let mut queue = VecDeque::from([ROOT.to_owned()]);
+    let mut queue = VecDeque::from([(ROOT.to_owned(), Location::Other)]);
     let mut remaining = QUEUE_BYTES;
     // Opaque IDs can be long. Retain only salted fingerprints to reject cycles and duplicates.
     let hashes = RandomState::new();
     let mut seen = HashSet::from([hashes.hash_one(ROOT)]);
     let mut attempts = 0;
     let mut found_storage = false;
-    while let Some(parent) = queue.pop_front() {
+    while let Some((parent, location)) = queue.pop_front() {
         if visitor.stopped() {
             return Ok(false);
         }
@@ -274,6 +302,9 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
                 if parent == ROOT && !item.storage {
                     continue;
                 }
+                let Some(child) = location.child(&item) else {
+                    continue;
+                };
                 // EnumObjects enumerates direct children. Some iPhone drivers
                 // return a different WPD_OBJECT_PARENT_ID for every album.
                 // Keep the enumerated edge and never follow a reported parent.
@@ -282,10 +313,10 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
                     return Ok(false);
                 }
                 if item.folder {
-                    let cost = id.capacity() + size_of::<String>();
+                    let cost = id.capacity() + size_of::<(String, Location)>();
                     if cost <= remaining {
                         remaining -= cost;
-                        queue.push_back(id);
+                        queue.push_back((id, child));
                     } else {
                         visitor.partial();
                     }
@@ -381,6 +412,41 @@ pub(super) fn scan_one(id: &str, visitor: &mut impl Visitor) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_only_android_app_folders_at_the_storage_root() {
+        let folder = |name: &str| Metadata {
+            name: name.into(),
+            folder: true,
+            storage: false,
+            size: None,
+        };
+        let storage = Location::Other
+            .child(&Metadata {
+                storage: true,
+                ..folder("SD card")
+            })
+            .unwrap();
+        let android = storage.child(&folder("Android")).unwrap();
+        for name in ["data", "obb", "DATA", "Obb"] {
+            assert_eq!(android.child(&folder(name)), None);
+            assert!(storage.child(&folder(name)).is_some());
+        }
+        for name in ["media", "database", "obb-backup"] {
+            assert_eq!(android.child(&folder(name)), Some(Location::Other));
+        }
+        assert!(
+            android
+                .child(&Metadata {
+                    folder: false,
+                    ..folder("data")
+                })
+                .is_some()
+        );
+        let docs = storage.child(&folder("Documents")).unwrap();
+        let nested = docs.child(&folder("Android")).unwrap();
+        assert!(nested.child(&folder("data")).is_some());
+    }
 
     #[test]
     fn only_usb_portable_interfaces_are_opened() {
