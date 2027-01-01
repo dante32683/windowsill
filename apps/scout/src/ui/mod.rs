@@ -4,6 +4,7 @@ mod actions;
 mod browse;
 mod content;
 mod content_text;
+mod devices;
 mod exists_check;
 mod explorer_scope;
 mod geometry;
@@ -338,6 +339,7 @@ struct Popup {
     cold_open: bool,
     palette: style::Palette,
     scale: f32,
+    devices: devices::Devices,
     worker: QueryWorker,
     removable: removable::Removable,
     keep_path: Option<String>,

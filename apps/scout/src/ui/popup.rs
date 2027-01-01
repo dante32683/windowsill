@@ -85,6 +85,7 @@ impl Popup {
             cold_open: false,
             palette,
             scale: 0.0,
+            devices: devices::Devices::default(),
             worker: QueryWorker::with_media(
                 engine,
                 {
@@ -584,6 +585,10 @@ impl Popup {
         // Cards pinned beside the popup stop being a sidebar: they move and resize like Peep's from now on.
         self.deck.free_kept();
         // Closing the popup kills a content search's helper (plan, "Cancelling as the user types").
+        if self.devices.active {
+            self.leave_devices();
+            self.field.clear();
+        }
         self.content.hide();
         let media = self.removable.clear();
         if !media.is_empty() && self.searching_names() {
@@ -647,12 +652,10 @@ impl Popup {
 mod tests {
     use super::*;
 
-    #[test]
-    fn retained_search_survives_idle_release_then_expiration_resets_everything() {
-        let dir = tempfile::tempdir().unwrap();
+    fn test_popup(dir: &Path) -> Popup {
         let engine = Engine {
             ranker: scout::ranking::Ranker::for_home(r"C:\Example"),
-            history: History::new(dir.path().join("picks.jsonl")),
+            history: History::new(dir.join("picks.jsonl")),
             pool_size: 1,
             index: scout::index::default_index(),
         };
@@ -661,13 +664,39 @@ mod tests {
             rim: style::PRIMARY,
             accent: style::PRIMARY,
         };
-        let mut popup = Popup::state(
+        Popup::state(
             engine,
             Arc::new(Switch::new(scout::index::Backend::Everything)),
             Box::new(host::WindowState::new()),
             HWND::default(),
             palette,
-        );
+        )
+    }
+
+    #[test]
+    fn removable_drive_changes_leave_a_device_search_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut popup = test_popup(dir.path());
+        popup.removable.enabled = true;
+        popup.field.insert("device: *.jpg");
+        popup.devices.active = true;
+        popup.generation = 11;
+        popup.pressed = Some(1);
+        assert!(!popup.searching_names());
+        popup.drives_changed();
+        assert_eq!(popup.generation, 11);
+        assert_eq!(popup.pressed, Some(1));
+        assert!(!popup.removable.scanning());
+        popup.leave_devices();
+        popup.field.clear();
+        popup.field.insert("report");
+        assert!(popup.searching_names());
+    }
+
+    #[test]
+    fn retained_search_survives_idle_release_then_expiration_resets_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut popup = test_popup(dir.path());
         let (completed_tx, completed_rx) = std::sync::mpsc::channel();
         popup.worker = QueryWorker::with_wake(
             Engine {

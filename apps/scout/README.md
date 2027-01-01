@@ -36,6 +36,23 @@ refreshes the list. Closing the popup discards it. Files you choose still go int
 
 Scripts can request a one-time scan with `scout.com query "report" --removable --plain`. This waits for the scan.
 
+## Search a USB phone or camera
+
+Unlock the device and allow USB file access. Use File Transfer on Android or a camera's MTP or PTP mode.
+What you can search depends on what Windows exposes. On iPhone this generally means photos and videos.
+
+- In Win+F, type `device: *.jpg`, `device: DCIM IMG_` or `device: *`. The first 100 matches appear as Scout reads names.
+- Use a file type, `size:`, `-word` or a wildcard to narrow results. Folders, date filters and file contents are unavailable.
+- Scout skips `Android/data` and `Android/obb` at the root of each device storage area so large app folders don't use up the scan limit. It still searches `Android/media`.
+- Device results are search only. Use the arrow keys or click to select a file. Scout keeps the selection as new results arrive.
+- If a connected phone exposes no files, Scout retries while the search stays open. Press F5 after unlocking or to refresh any device search.
+- Connecting or disconnecting a USB phone or camera refreshes the list. Close the popup to discard it.
+- In a terminal, run `scout.com devices "*.jpg"`. Add `--count` for totals without device or file names.
+
+Only an explicit device search starts discovery. Scout reads metadata in the background and keeps a bounded snapshot in RAM.
+Large, locked or inaccessible collections can return partial results. The service and search history never receive this list.
+Scout reads names and metadata only. Device files cannot be opened, previewed or copied from the popup.
+
 ## Install
 
 Use the [windowsill installer](../../README.md#install), or [build it from source](../../docs/install.md).

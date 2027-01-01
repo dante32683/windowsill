@@ -19,7 +19,7 @@ const OMIT: u32 = 0x2 | 0x4 | 0x400 | 0x1000;
 
 /// Use the native index's ordinary-term rules. Wildcards still go through Search::keeps,
 /// and extension chips compare the original suffix, so an accent cannot change file type.
-fn fold(text: &str) -> String {
+pub fn fold(text: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
     if text.is_ascii() {
         return text.to_ascii_lowercase();

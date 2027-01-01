@@ -124,7 +124,8 @@ fn load(
 impl Popup {
     pub(super) fn searching_names(&self) -> bool {
         let text = self.field.query();
-        !text.trim().is_empty()
+        !self.devices.active
+            && !text.trim().is_empty()
             && matches!(
                 content::mode(&text, self.browse.path.as_deref(), self.index.backend()),
                 content::Mode::Name

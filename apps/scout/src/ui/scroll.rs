@@ -23,6 +23,7 @@ impl Popup {
         row == Some(0) && self.content_offer().is_some()
     }
     pub(super) fn select(&mut self, index: usize) {
+        self.devices.choose();
         self.selected = index.min(self.rows.len().saturating_sub(1));
         self.selection.target = self.selected as f64 * f64::from(ROW);
         if !self.animation {
@@ -94,6 +95,9 @@ impl Popup {
     /// Asks for the icons of the visible rows and of the rows the list is heading toward,
     /// as many as it would cover in ICON_LOOKAHEAD_S at its current speed.
     pub(super) fn request_icons(&mut self) {
+        if self.devices.active {
+            return;
+        }
         let len = self.rows.len();
         let first = (self.scroll.target / f64::from(ROW)).floor() as usize;
         let visible = first.min(len)..(first + ROWS).min(len);

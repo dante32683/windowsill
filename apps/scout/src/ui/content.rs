@@ -409,6 +409,9 @@ impl Popup {
     /// The offer a name search with no results makes ("Search inside files for …"), when taking it would run a
     /// content search: the native index answers and the text is long enough and allowed after the marker.
     pub(super) fn content_offer(&self) -> Option<String> {
+        if self.devices.active {
+            return None;
+        }
         let text = self.field.text.trim();
         let answered = self.painted_generation == self.generation && self.pending.is_none();
         if !answered || !self.rows.is_empty() || self.error || self.content.query().is_some() {
