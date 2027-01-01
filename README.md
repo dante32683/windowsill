@@ -38,7 +38,8 @@ settings and history**.
 - The apps start when you sign in, except Flip. You can turn that off in Settings > Apps > Startup.
 - Stash saves your clipboard history on your PC, unencrypted. It skips API keys and tokens it recognizes, but a password
   you copy could end up in there.
-- Scout runs a background service as SYSTEM to index your C: drive. It doesn't search other drives yet.
+- Scout runs a background service as SYSTEM to index your C: drive. It can also search USB drives, if you turn that on,
+  and phones and cameras plugged in over USB. It doesn't search other internal drives yet.
 - Setup adds a certificate for each app to the ones Windows trusts. [Here's why](docs/install.md#certificates).
 - The apps check GitHub for updates once a day. They don't send anything else.
 

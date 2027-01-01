@@ -380,8 +380,8 @@ impl Store {
             found.truncate(cap);
         };
         // A positive name term of at least `MIN_NEEDLE_BYTES` ASCII bytes drives the base scan from the name
-        // arena (`arena.rs`), the longest such term being the likeliest to be selective. Its candidates still go
-        // through `matches`, so the arena only narrows which entries are tested.
+        // arena (`arena.rs`), the longest such term being the likeliest to be selective. The arena verifies that
+        // term; `base_matches` below checks whatever else the query asks.
         let driver = query
             .terms
             .iter()

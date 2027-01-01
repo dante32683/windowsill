@@ -43,7 +43,7 @@ use windows::Win32::{
     },
 };
 
-/// The working card's second line for "Remove location and camera info".
+/// The working card's second line for "Remove location and camera info". "Remove audio" has none: its title says it.
 const STRIP_LINE: &str = "Location and camera info";
 
 // Glimpse app.rs uses a 16 ms frame while its card animates.
@@ -66,6 +66,9 @@ enum Action {
         /// Remove location and camera info in place ("Remove location and camera info" in the menu).
         #[arg(long, conflicts_with = "smaller")]
         strip: bool,
+        /// Save a copy without sound beside each video ("Remove audio" in the menu).
+        #[arg(long, conflicts_with_all = ["smaller", "strip"])]
+        no_audio: bool,
         #[arg(required = true, num_args = 1..)]
         files: Vec<PathBuf>,
     },
@@ -182,10 +185,12 @@ fn start_restore(
     });
 }
 
-/// The preset the `--smaller` and `--strip` flags ask for.
-fn preset_for(smaller: bool, strip: bool) -> Preset {
+/// The preset the `--smaller`, `--strip`, and `--no-audio` flags ask for.
+fn preset_for(smaller: bool, strip: bool, no_audio: bool) -> Preset {
     if strip {
         Preset::Strip
+    } else if no_audio {
+        Preset::Mute
     } else if smaller {
         Preset::Smaller
     } else {
@@ -216,8 +221,9 @@ fn run() -> anyhow::Result<()> {
             to,
             smaller,
             strip,
+            no_audio,
             files,
-        } => (files, Some((to, preset_for(smaller, strip)))),
+        } => (files, Some((to, preset_for(smaller, strip, no_audio)))),
         Action::Undo { files } => (files, None),
         Action::About => {
             about::run(HWND(cli.owner as *mut _));
@@ -243,11 +249,13 @@ fn run() -> anyhow::Result<()> {
     let mut state = State {
         title: match &conversion {
             Some((_, Preset::Strip)) => format!("Removing info from {}", name(&files)),
+            Some((_, Preset::Mute)) => format!("Removing audio from {}", name(&files)),
             Some(_) => format!("Converting {}", name(&files)),
             None => format!("Restoring {}", name(&files)),
         },
         line: match &conversion {
             Some((_, Preset::Strip)) => STRIP_LINE.into(),
+            Some((_, Preset::Mute)) => String::new(),
             Some((to, preset)) if to != "same" => format!(
                 "To {}{}",
                 to.to_uppercase(),
@@ -297,6 +305,7 @@ fn run() -> anyhow::Result<()> {
         let worker_tx = tx.clone();
         let fallback_title = match &conversion {
             Some((_, Preset::Strip)) => format!("Couldn't remove info from {}", name(&files)),
+            Some((_, Preset::Mute)) => format!("Couldn't remove audio from {}", name(&files)),
             Some(_) => format!("Couldn't convert {}", name(&files)),
             None => format!("Couldn't restore {}", name(&files)),
         };
@@ -308,6 +317,7 @@ fn run() -> anyhow::Result<()> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(match preset {
                         Preset::Strip => STRIP_LINE.to_owned(),
+                        Preset::Mute => String::new(),
                         Preset::Smaller => format!("To {label}, smaller"),
                         _ => format!("To {label}"),
                     });

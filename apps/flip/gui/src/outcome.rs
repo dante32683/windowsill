@@ -87,10 +87,16 @@ pub fn arrow_label(from: &Path, to: &Path) -> String {
         format!("{from} → {to}")
     }
 }
-/// "renamed: b.webp existed" when `output` isn't the name converting `input` would take, because that
+/// "renamed: b.webp existed" when `output` isn't the name `preset` would give `input`, because that
 /// name was taken and the output was numbered (design.md, Name clashes).
-fn rename_note(input: &Path, output: &Path) -> Option<String> {
-    let wanted = file_name(&input.with_extension(output.extension()?));
+fn rename_note(input: &Path, output: &Path, preset: Preset) -> Option<String> {
+    let extension = output.extension()?;
+    let target = extension.to_string_lossy().parse::<Format>();
+    let wanted = target
+        .ok()
+        .and_then(|target| preset.output_beside(input, target))
+        .unwrap_or_else(|| input.with_extension(extension));
+    let wanted = file_name(&wanted);
     (!wanted.eq_ignore_ascii_case(&file_name(output))).then(|| format!("renamed: {wanted} existed"))
 }
 /// The name a row shows before its output exists: the name the conversion would take if nothing is in the way.
@@ -388,9 +394,14 @@ pub fn convert(
         },
         &cancellation,
     );
+    let removing = match preset {
+        Preset::Strip => Some(&strip_outcome::INFO),
+        Preset::Mute => Some(&strip_outcome::AUDIO),
+        _ => None,
+    };
     let mut outputs = Vec::new();
     let mut errors = Vec::new();
-    // "More formats" outputs are new files beside the originals.
+    // "More formats" and "Remove audio" outputs are new files beside the originals.
     let mut saved_beside = 0;
     let mut unchanged = 0;
     let mut rows = Vec::new();
@@ -404,7 +415,7 @@ pub fn convert(
                         unchanged += 1;
                         rows.push(RowOutcome {
                             label: file_name(input),
-                            detail: strip_outcome::NONE_DETAIL.into(),
+                            detail: removing.unwrap_or(&strip_outcome::INFO).none.into(),
                             undo: None,
                             ok: false,
                             sizes: None,
@@ -437,23 +448,25 @@ pub fn convert(
                                 .into(),
                             );
                         }
-                        saved_beside += usize::from(c.plan.more);
+                        saved_beside += usize::from(c.plan.more || preset.saves_beside());
                         let after = std::fs::metadata(&c.result.output).map_or(0, |m| m.len());
                         before += sizes_before[index];
                         rows.push(RowOutcome {
                             label: arrow_label(input, &c.result.output),
-                            detail: rename_note(input, &c.result.output).unwrap_or_else(|| {
-                                if preset == Preset::Strip {
-                                    strip_outcome::removed_detail(sizes_before[index], after)
-                                } else {
-                                    format!(
-                                        "{} → {} ({})",
-                                        size(sizes_before[index]),
-                                        size(after),
-                                        size_change(sizes_before[index], after)
-                                    )
-                                }
-                            }),
+                            detail: rename_note(input, &c.result.output, preset).unwrap_or_else(
+                                || {
+                                    if removing.is_some() {
+                                        strip_outcome::removed_detail(sizes_before[index], after)
+                                    } else {
+                                        format!(
+                                            "{} → {} ({})",
+                                            size(sizes_before[index]),
+                                            size(after),
+                                            size_change(sizes_before[index], after)
+                                        )
+                                    }
+                                },
+                            ),
                             undo: row_undo,
                             ok: true,
                             sizes: Some((sizes_before[index], after)),
@@ -488,8 +501,9 @@ pub fn convert(
     let all_saved_beside =
         errors.is_empty() && !outputs.is_empty() && saved_beside == outputs.len();
     let saved_names = name(&outputs);
-    let mut outcome = if preset == Preset::Strip {
+    let mut outcome = if let Some(words) = removing {
         strip_outcome::outcome(
+            words,
             &files,
             outputs.len(),
             unchanged,
@@ -825,18 +839,29 @@ mod tests {
     fn rows_name_the_output_and_note_a_numbered_rename() {
         let (input, output) = (Path::new(r"C:\x\a.png"), Path::new(r"C:\x\a.webp"));
         assert_eq!(arrow_label(input, output), "a.png → a.webp");
-        assert_eq!(rename_note(input, output), None);
+        assert_eq!(rename_note(input, output, Preset::Normal), None);
         // The numbered output says which name was taken.
         let numbered = Path::new(r"C:\x\a (2).webp");
         assert_eq!(arrow_label(input, numbered), "a.png → a (2).webp");
         assert_eq!(
-            rename_note(input, numbered).as_deref(),
+            rename_note(input, numbered, Preset::Normal).as_deref(),
             Some("renamed: a.webp existed")
+        );
+        // "Remove audio" has a name of its own, which is not a rename until it is numbered.
+        let (video, silent) = (
+            Path::new(r"C:\x\a.mp4"),
+            Path::new(r"C:\x\a (no audio).mp4"),
+        );
+        assert_eq!(rename_note(video, silent, Preset::Mute), None);
+        let numbered = Path::new(r"C:\x\a (no audio) (2).mp4");
+        assert_eq!(
+            rename_note(video, numbered, Preset::Mute).as_deref(),
+            Some("renamed: a (no audio).mp4 existed")
         );
         // Smaller keeps the file's own name, so there is nothing to say or to arrow.
         let same = Path::new(r"C:\x\Photo.JPG");
         assert_eq!(arrow_label(same, same), "Photo.JPG");
-        assert_eq!(rename_note(same, same), None);
+        assert_eq!(rename_note(same, same, Preset::Smaller), None);
         // The name a row shows before its output exists.
         assert_eq!(planned_label(input, Some(Format::Webp)), "a.png → a.webp");
         assert_eq!(planned_label(input, None), "a.png");

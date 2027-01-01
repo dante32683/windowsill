@@ -5,8 +5,13 @@ use super::*;
 pub const SHARING_IMAGE_MAX_SIDE: u32 = 2048;
 
 pub fn sharing_name(input: &Path, target: Format) -> PathBuf {
+    beside_name(input, "shared", target)
+}
+
+/// `clip (note).ext`, the name of a preset's new file beside `input`.
+pub(super) fn beside_name(input: &Path, note: &str, target: Format) -> PathBuf {
     let mut stem = input.file_stem().unwrap_or_default().to_os_string();
-    stem.push(" (shared).");
+    stem.push(format!(" ({note})."));
     stem.push(target.extension());
     input.with_file_name(stem)
 }

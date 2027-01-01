@@ -182,6 +182,23 @@ pub enum Preset {
     /// "Remove location and camera info": the file rewritten in place with that metadata gone and the
     /// picture bytes untouched (`strip`). Not a size preset, but it runs through the same replacement path.
     Strip,
+    /// "Remove audio": a video's own container with every audio track gone and the picture copied unchanged,
+    /// saved beside the original (`media::lossless::without_audio`).
+    Mute,
+}
+impl Preset {
+    /// The new file beside `input` that a preset saves when it leaves the original as it is, before numbering.
+    pub fn output_beside(self, input: &Path, target: Format) -> Option<PathBuf> {
+        match self {
+            Self::Sharing => Some(sharing_name(input, target)),
+            Self::Mute => Some(sharing::beside_name(input, "no audio", target)),
+            _ => None,
+        }
+    }
+    /// Whether the result is a new file beside the original, which stays as it is.
+    pub fn saves_beside(self) -> bool {
+        matches!(self, Self::Sharing | Self::Mute)
+    }
 }
 /// A size preset's standing for one file, as `flip targets` lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -488,6 +505,22 @@ pub fn plan(input: &Path, target: Format, preset: Preset) -> Result<Plan> {
             "location and camera info can be removed from a JPEG, PNG, or WebP file only"
         );
     }
+    if preset == Preset::Mute
+        && let Some(output) = preset.output_beside(&input, target)
+    {
+        ensure!(
+            can_remove_audio(&detection) && !more && detection.source == target.extension(),
+            "audio can be removed from an MP4, MOV, MKV, or WebM video only"
+        );
+        return Ok(Plan {
+            output,
+            input,
+            detection,
+            target,
+            preset,
+            more,
+        });
+    }
     // A "more" output is always a new file, so even the input's own name counts as taken.
     let output = if (recompress || preset == Preset::Strip) && !more {
         input.clone()
@@ -526,7 +559,7 @@ pub fn numbered_name(path: &Path, number: u32) -> PathBuf {
 /// `Plan::more` still says whether the target is a "More formats" one.
 pub fn plan_copy(input: &Path, target: Format, preset: Preset, out_dir: &Path) -> Result<Plan> {
     ensure!(
-        !matches!(preset, Preset::Sharing | Preset::Strip),
+        !preset.saves_beside() && preset != Preset::Strip,
         "this preset works on the file itself or saves beside it; use convert"
     );
     let (input, detection, more) = resolve(input, target)?;
@@ -561,6 +594,8 @@ pub struct Availability {
     pub smaller: bool,
     /// "Remove location and camera info": a JPEG, PNG, or WebP.
     pub strip: bool,
+    /// "Remove audio": a video. The menu can't open files, so a silent one is offered it too.
+    pub mute: bool,
     pub undo: bool,
 }
 
@@ -578,6 +613,7 @@ pub fn intersect(sets: impl IntoIterator<Item = Availability>) -> Availability {
         common.more.retain(|f| next.more.contains(f));
         common.smaller &= next.smaller;
         common.strip &= next.strip;
+        common.mute &= next.mute;
         common.undo |= next.undo;
     }
     common
@@ -595,6 +631,7 @@ pub fn availability(d: Detection) -> Availability {
         more: more_targets(&d),
         smaller,
         strip: can_remove_info(&d),
+        mute: can_remove_audio(&d),
         undo: false,
     }
 }
@@ -602,6 +639,11 @@ pub fn availability(d: Detection) -> Availability {
 /// Whether "Remove location and camera info" works on this file's format (`strip` writes these three).
 pub fn can_remove_info(d: &Detection) -> bool {
     matches!(d.source.as_str(), "jpg" | "png" | "webp")
+}
+
+/// Whether "Remove audio" works on this file: a video in a container Flip writes.
+pub fn can_remove_audio(d: &Detection) -> bool {
+    d.kind == Kind::Video && matches!(d.source.as_str(), "mp4" | "mov" | "mkv" | "webm")
 }
 
 /// A detection from the extension alone, without opening the file. Animation needs the

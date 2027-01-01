@@ -10,6 +10,7 @@ a format. It converts images, audio, video, and text.
   the original.
 - **Remove location and camera info** works on JPEG, PNG, and WebP photos. The original, with its location, is kept so you
   can undo it.
+- **Remove audio** works on MP4, MOV, MKV, and WebM videos. It saves a silent copy next to the original.
 - Undo works for 30 days. The oldest originals are deleted sooner if they take up more than 5 GB on a drive, or if there
   are more than 2,000. If you blacked something out of a photo, its original is kept for about a day.
 - Formats that lose something say so in the menu, like **GIF (no sound)**, and are saved as a new file next to the

@@ -193,7 +193,7 @@ fn frame_rate(rational: &str) -> Option<f64> {
         numerator.parse::<f64>().ok()?,
         denominator.parse::<f64>().ok()?,
     );
-    (denominator > 0.0 && numerator > 0.0).then(|| numerator / denominator)
+    (denominator > 0.0 && numerator > 0.0).then_some(numerator / denominator)
 }
 
 #[cfg(test)]

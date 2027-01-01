@@ -53,7 +53,10 @@ fn render_human(
     for row in rows {
         if let Some(conversion) = &row.conversion {
             if let Some(unchanged) = &conversion.unchanged {
-                if matches!(conversion.plan.preset, Preset::Sharing | Preset::Strip) {
+                if matches!(
+                    conversion.plan.preset,
+                    Preset::Sharing | Preset::Strip | Preset::Mute
+                ) {
                     writeln!(out, "{}: {}", unchanged.reason, row.input.display())?;
                     continue;
                 }
@@ -66,7 +69,7 @@ fn render_human(
                 continue;
             }
             let action = match conversion.plan.preset {
-                Preset::Sharing => "Saved",
+                Preset::Sharing | Preset::Mute => "Saved",
                 Preset::Strip => "Removed location and camera info from",
                 _ => "Converted",
             };
@@ -107,6 +110,9 @@ enum PresetArg {
     /// Remove location and camera info from a JPEG, PNG, or WebP in place, without re-encoding. A file with
     /// none is reported as unchanged.
     RemoveInfo,
+    /// Save a copy of a video without its sound beside the original, without re-encoding. A video with no
+    /// audio is reported as unchanged.
+    RemoveAudio,
 }
 
 #[derive(Subcommand)]
@@ -336,6 +342,7 @@ fn run(cli: &Cli) -> anyhow::Result<bool> {
                 Some(PresetArg::Smallest) => Preset::Smallest,
                 Some(PresetArg::Sharing) => Preset::Sharing,
                 Some(PresetArg::RemoveInfo) => Preset::Strip,
+                Some(PresetArg::RemoveAudio) => Preset::Mute,
                 None if *smaller => Preset::Smaller,
                 None => Preset::Normal,
             };

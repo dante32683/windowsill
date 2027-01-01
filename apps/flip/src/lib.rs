@@ -452,6 +452,11 @@ mod engine {
                         return Ok(unchanged_conversion(plan, id, reason.into()));
                     }
                 }
+            } else if preset == Preset::Mute {
+                if !media::lossless::without_audio(&plan, &temp, progress, cancellation)? {
+                    return Ok(unchanged_conversion(plan, id, "No audio to remove".into()));
+                }
+                Encoded::written(plan.target)
             } else if let Some(found) = lossless {
                 match lossless::run(&plan, found, &temp, progress, cancellation)? {
                     lossless::Candidate::Ready => Encoded::written(plan.target),
@@ -494,7 +499,7 @@ mod engine {
                 .context("flushing validated output")?;
             drop(guard);
             drop(original);
-            if plan.more || plan.preset == Preset::Sharing {
+            if plan.more || plan.preset.saves_beside() {
                 // The input stays untouched, so there is nothing to protect or move.
                 cancellation.check()?;
                 let (temp, _ownership) = temp.into_parts();

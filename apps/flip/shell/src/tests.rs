@@ -89,6 +89,7 @@ fn pending_commands_enable_and_completed_unavailable_commands_hide() {
         Action::Convert(Format::Png),
         Action::Smaller,
         Action::StripInfo,
+        Action::RemoveAudio,
     ] {
         assert_eq!(command_state(action, None), ECS_ENABLED.0 as u32);
         assert_eq!(
@@ -170,9 +171,10 @@ fn menu_lists_formats_then_labeled_lossy_targets_then_smaller_then_undo() {
             "FLAC (audio only)",
             "GIF (no sound)",
             "Smaller",
+            "Remove audio",
             "Undo conversion",
         ],
-        "labeled items, then Smaller, then Undo"
+        "labeled items, then Smaller, Remove audio, and Undo"
     );
     assert_eq!(
         submenu_actions(&video)[..first_labeled],
@@ -339,6 +341,25 @@ fn remove_location_and_camera_info_is_offered_for_jpeg_png_and_webp_only() {
 }
 
 #[test]
+fn remove_audio_is_offered_for_videos_only_and_sits_before_undo() {
+    use plan::Kind;
+    for source in ["mp4", "mov", "mkv", "webm"] {
+        let mut video = detected(Kind::Video, source, false);
+        video.undo = true;
+        let titles = menu_titles(&video);
+        assert_eq!(
+            titles[titles.len() - 2..],
+            ["Remove audio", "Undo conversion"],
+            "{source}"
+        );
+    }
+    assert!(!detected(Kind::Image, "gif", true).mute);
+    assert!(!detected(Kind::Audio, "mp3", false).mute);
+    let mixed = plan::guess(&["a.mp4".into(), "b.jpg".into()]);
+    assert!(plan::guess(&["a.mp4".into()]).mute && !mixed.mute);
+}
+
+#[test]
 fn the_menu_examples_in_the_design_doc_are_the_real_lists() {
     // apps/flip/docs/design.md, "The Flip menu", lists these three flyouts; change both together.
     use plan::Kind;
@@ -349,7 +370,7 @@ fn the_menu_examples_in_the_design_doc_are_the_real_lists() {
     );
     assert_eq!(
         titles(Kind::Video, "mp4", false),
-        "MP4, MOV, WEBM, MKV, MP3 (audio only), WAV (audio only), FLAC (audio only), GIF (no sound), Smaller"
+        "MP4, MOV, WEBM, MKV, MP3 (audio only), WAV (audio only), FLAC (audio only), GIF (no sound), Smaller, Remove audio"
     );
     assert_eq!(
         titles(Kind::Image, "gif", true),

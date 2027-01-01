@@ -645,7 +645,13 @@ impl Card {
         let (title_format, line_format) = (fonts(&TITLE)?, fonts(&DETAIL)?);
         let (name_format, detail_format) = (fonts(&ROW_NAME)?, fonts(&ROW_DETAIL)?);
         let (title_w, title_h) = measure(factory, &view.title, &title_format)?;
-        let (line_w, line_h) = measure(factory, &one_line(&view.line), &line_format)?;
+        // A finished card with only a title centers it. A working one keeps the line's slot, so the card doesn't grow
+        // when its result fills it.
+        let (line_w, line_h) = match (view.line.is_empty(), view.busy) {
+            (true, true) => (0.0, measure(factory, SAMPLE_TEXT, &line_format)?.1),
+            (true, false) => (0.0, 0.0),
+            (false, _) => measure(factory, &one_line(&view.line), &line_format)?,
+        };
         let mut m = Metrics {
             title_w,
             title_h,

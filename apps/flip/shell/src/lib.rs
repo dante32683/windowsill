@@ -219,6 +219,8 @@ enum Action {
     Smaller,
     /// "Remove location and camera info": rewrites a JPEG, PNG, or WebP in place without re-encoding it.
     StripInfo,
+    /// "Remove audio": saves a copy of a video without its sound beside it, without re-encoding.
+    RemoveAudio,
     /// A lossy target from `Availability::more`, listed after the normal formats under a label that says
     /// what it drops (`lossy_title`).
     ConvertMore(Format),
@@ -245,6 +247,7 @@ fn title(action: Action) -> String {
         Action::ConvertMore(f) => lossy_title(f),
         Action::Smaller => "Smaller".into(),
         Action::StripInfo => "Remove location and camera info".into(),
+        Action::RemoveAudio => "Remove audio".into(),
         Action::Undo => "Undo conversion".into(),
     }
 }
@@ -259,7 +262,7 @@ fn lossy_title(format: Format) -> String {
 }
 
 /// What Flip's flyout lists for `a`, in menu order: the formats, the labeled lossy targets, Smaller, Remove
-/// location and camera info, then Undo; an empty list hides Flip. Nothing about Flip itself is listed: a context
+/// location and camera info (photos) or Remove audio (videos), then Undo; an empty list hides Flip. Nothing about Flip itself is listed: a context
 /// menu's items apply to the clicked object (Microsoft Learn, Win32 "Menus"), so the About card opens from the
 /// Start menu's "Flip" shortcut instead (`scripts/install.ps1`).
 fn submenu_actions(a: &Availability) -> Vec<Action> {
@@ -270,6 +273,9 @@ fn submenu_actions(a: &Availability) -> Vec<Action> {
     }
     if a.strip {
         actions.push(Action::StripInfo);
+    }
+    if a.mute {
+        actions.push(Action::RemoveAudio);
     }
     if a.undo {
         actions.push(Action::Undo);
@@ -298,6 +304,7 @@ fn command_state(action: Action, availability: Option<&Availability>) -> u32 {
         Action::ConvertMore(f) => a.more.contains(&f),
         Action::Smaller => a.smaller,
         Action::StripInfo => a.strip,
+        Action::RemoveAudio => a.mute,
     };
     if available { ECS_ENABLED } else { ECS_HIDDEN }.0 as u32
 }
@@ -543,6 +550,7 @@ impl IExplorerCommand_Impl for ShellCommand_Impl {
             }
             Action::Smaller => GUID::from_u128(0x2a58d248_1c54_4f95_991b_b60954ca4400),
             Action::StripInfo => GUID::from_u128(0x2a58d248_1c54_4f95_991b_b60954ca4500),
+            Action::RemoveAudio => GUID::from_u128(0x2a58d248_1c54_4f95_991b_b60954ca4800),
             // ...ca4700 was "About Flip…", which left the menu; it stays retired so no other item reuses it.
             Action::ConvertMore(f) => {
                 GUID::from_u128(0x2a58d248_1c54_4f95_991b_b60954ca4600 + canonical_offset(f))
@@ -582,6 +590,9 @@ impl IExplorerCommand_Impl for ShellCommand_Impl {
             Action::StripInfo => {
                 process.args(["convert", "--to", "same", "--strip"]);
             }
+            Action::RemoveAudio => {
+                process.args(["convert", "--to", "same", "--no-audio"]);
+            }
             Action::Undo => {
                 process.arg("undo");
             }
@@ -605,7 +616,9 @@ impl IExplorerCommand_Impl for ShellCommand_Impl {
     fn GetFlags(&self) -> Result<u32> {
         Ok(match self.action {
             Action::Menu => ECF_HASSUBCOMMANDS,
-            Action::Smaller | Action::StripInfo | Action::Undo => ECF_SEPARATORBEFORE,
+            Action::Smaller | Action::StripInfo | Action::RemoveAudio | Action::Undo => {
+                ECF_SEPARATORBEFORE
+            }
             // A rule between the normal formats and the first labeled one.
             Action::ConvertMore(f) if self.starts_labeled_group(f) => ECF_SEPARATORBEFORE,
             _ => ECF_DEFAULT,

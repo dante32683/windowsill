@@ -16,9 +16,10 @@ use std::path::Path;
 /// FLAC compression level 8, the strongest ffmpeg's encoder offers without its experimental options
 /// (design: "FLAC, compression level 8").
 const FLAC_COMPRESSION_LEVEL: &str = "8";
-/// Codec parameters, as ffprobe names them, that a remux must leave as they were. `extradata_hash` (from
-/// `-show_data_hash`) stands for the codec configuration bytes.
-const CODEC_PARAMETER_KEYS: [&str; 22] = [
+/// Codec parameters, as ffprobe names them, that a remux must leave as they were. `same_codec_configuration`
+/// compares the codec configuration bytes. `avg_frame_rate` isn't here: ffprobe works it out from the stream's length,
+/// which a copy can round differently (a Pixel clip, 2026-12-31), and the packet hashes cover every frame's time.
+const CODEC_PARAMETER_KEYS: [&str; 20] = [
     "codec_name",
     "profile",
     "level",
@@ -35,12 +36,10 @@ const CODEC_PARAMETER_KEYS: [&str; 22] = [
     "field_order",
     "sample_aspect_ratio",
     "display_aspect_ratio",
-    "avg_frame_rate",
     "sample_fmt",
     "sample_rate",
     "channels",
     "channel_layout",
-    "extradata_hash",
 ];
 /// Options that make ffmpeg stop at damaged input instead of skipping it, ahead of `-i`: `explode` turns
 /// every detected bitstream error into a failure.
@@ -64,18 +63,29 @@ const HASH_ALGORITHM: &str = "sha256";
 fn clean_run(
     what: &str,
     mut command: std::process::Command,
+    kept: Kept,
     cancellation: &Cancellation,
     sink: impl FnMut(&[u8]),
 ) -> Result<()> {
     let (status, stderr) = child::run(&mut command, cancellation, sink)?;
-    let message = stderr.trim();
-    if !status.success() || !message.is_empty() {
+    let problem = first_problem(&stderr, kept);
+    if !status.success() || problem.is_some() {
         return keep(format!(
             "{what} didn't read the file cleanly: {}",
-            message.lines().next().unwrap_or("it failed")
+            problem.unwrap_or("it failed")
         ));
     }
     Ok(())
+}
+
+/// The first line ffmpeg printed that matters. The bundled 8.0.3 prints "[opus @ ...] Error parsing Opus packet
+/// header." at the end of every MKV and WebM with Opus sound, even for a stream it was told to skip (9.0.2 doesn't).
+/// That says nothing about the copy when the sound is being dropped.
+fn first_problem(stderr: &str, kept: Kept) -> Option<&str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !(kept == Kept::NoAudio && line.starts_with("[opus @ ")))
 }
 
 /// `clean_run`'s stdout as text, for the short outputs (one hash line, ffprobe's JSON).
@@ -85,7 +95,7 @@ fn output_of(
     cancellation: &Cancellation,
 ) -> Result<String> {
     let mut stdout = Vec::new();
-    clean_run(what, command, cancellation, |bytes| {
+    clean_run(what, command, Kept::Everything, cancellation, |bytes| {
         stdout.extend_from_slice(bytes);
     })?;
     Ok(String::from_utf8_lossy(&stdout).into_owned())
@@ -138,20 +148,19 @@ fn audio_hash(path: &Path, cancellation: &Cancellation) -> Result<String> {
     output_of("ffmpeg's audio hash", ffmpeg, cancellation).map(|text| text.trim().to_owned())
 }
 
-/// ffmpeg's `framehash` for every stream copied as it is: header lines (time bases, codec, extradata) and
-/// one line per packet (stream, dts, pts, duration, size, hash). `-copyts` matters: without it ffmpeg
+/// ffmpeg's `framehash` for every stream copied as it is: header lines (time bases, codec) and one line per packet (stream, dts, pts, duration, size, hash). `-copyts` matters: without it ffmpeg
 /// moves each input's first timestamp to zero, which hides a candidate shifted as a whole (measured with
 /// `-output_ts_offset 1` on MKV and MP4: identical lines without it, 1000 and 12288 ticks later with it).
-fn packet_hashes(path: &Path, cancellation: &Cancellation) -> Result<(u64, u64, u64)> {
+/// The `#extradata` header lines are left out, because `same_codec_configuration` compares those bytes.
+fn packet_hashes(path: &Path, kept: Kept, cancellation: &Cancellation) -> Result<(u64, u64, u64)> {
     let mut ffmpeg = command("ffmpeg")?;
     ffmpeg
         .args(READ_STRICTLY)
         .args(["-copyts", "-i"])
         .arg(path)
+        .arg("-xerror")
+        .args(kept.maps())
         .args([
-            "-xerror",
-            "-map",
-            "0",
             "-c",
             "copy",
             "-f",
@@ -161,10 +170,103 @@ fn packet_hashes(path: &Path, cancellation: &Cancellation) -> Result<(u64, u64, 
             "-",
         ]);
     let mut transcript = Fingerprint::new();
-    clean_run("ffmpeg's packet hash", ffmpeg, cancellation, |bytes| {
-        transcript.add(bytes);
-    })?;
+    let mut unfinished = Vec::new(); // The start of a line whose end is in the next chunk.
+    clean_run(
+        "ffmpeg's packet hash",
+        ffmpeg,
+        kept,
+        cancellation,
+        |bytes| {
+            for piece in bytes.split_inclusive(|b| *b == b'\n') {
+                unfinished.extend_from_slice(piece);
+                if piece.ends_with(b"\n") {
+                    if !unfinished.starts_with(b"#extradata") {
+                        transcript.add(&unfinished);
+                    }
+                    unfinished.clear();
+                }
+            }
+        },
+    )?;
+    transcript.add(&unfinished);
     Ok(transcript.finish())
+}
+
+/// Whether two streams' codec configuration (ffprobe's extradata) means the same. Equal hashes do; for HEVC two
+/// fields that ffmpeg rewrites and that don't affect decoding may differ (`hevc_configuration`).
+fn same_codec_configuration(
+    (input, a): (&Path, &serde_json::Value),
+    (temp, b): (&Path, &serde_json::Value),
+    cancellation: &Cancellation,
+) -> Result<bool> {
+    if a.get("extradata_hash") == b.get("extradata_hash") {
+        return Ok(true);
+    }
+    if a["codec_name"] != "hevc" || b["codec_name"] != "hevc" {
+        return Ok(false);
+    }
+    let configuration = |path: &Path, stream: &serde_json::Value| -> Result<Option<Vec<u8>>> {
+        Ok(hevc_configuration(extradata(path, stream, cancellation)?))
+    };
+    let source = configuration(input, a)?;
+    Ok(source.is_some() && source == configuration(temp, b)?)
+}
+
+/// A stream's extradata bytes, read from ffprobe's hex dump.
+fn extradata(
+    path: &Path,
+    stream: &serde_json::Value,
+    cancellation: &Cancellation,
+) -> Result<Vec<u8>> {
+    /// A dump line is `00000010: 0000 0000 ... 0000  text`: the offset, 16 bytes as hex, then the same as text.
+    const HEX_COLUMNS: std::ops::Range<usize> = 10..50;
+    let mut ffprobe = command("ffprobe")?;
+    ffprobe
+        .args(["-v", "error", "-show_data", "-of", "json"])
+        .args(["-show_entries", "stream=extradata", "-select_streams"])
+        .arg(stream["index"].to_string())
+        .arg(path);
+    let json: serde_json::Value =
+        serde_json::from_str(&output_of("ffprobe", ffprobe, cancellation)?)?;
+    let dump = json["streams"][0]["extradata"].as_str().unwrap_or_default();
+    let digits: Vec<u8> = dump
+        .lines()
+        .flat_map(|line| line.bytes().take(HEX_COLUMNS.end).skip(HEX_COLUMNS.start))
+        .filter_map(|c| char::from(c).to_digit(16).map(|digit| digit as u8))
+        .collect();
+    let (bytes, _) = digits.as_chunks::<2>();
+    Ok(bytes.iter().map(|[high, low]| high << 4 | low).collect())
+}
+
+/// An HEVC configuration record (`hvcC`, ISO/IEC 14496-15, 8.3.3.1) with the two fields cleared that ffmpeg
+/// rewrites when it copies a stream: avgFrameRate, a hint where 0 means unspecified (NVENC recordings say 60), and
+/// each parameter-set array's array_completeness bit (a Pixel 9 leaves it 0). The parameter sets themselves stay, so
+/// a real change still shows. `None` when the bytes aren't such a record.
+fn hevc_configuration(mut record: Vec<u8>) -> Option<Vec<u8>> {
+    const VERSION: u8 = 1;
+    const AVERAGE_FRAME_RATE: std::ops::Range<usize> = 19..21;
+    const ARRAY_COUNT: usize = 22;
+    const ARRAY_COMPLETENESS: u8 = 0x80;
+    if *record.first()? != VERSION {
+        return None;
+    }
+    let arrays = *record.get(ARRAY_COUNT)?;
+    record[AVERAGE_FRAME_RATE].fill(0);
+    let length_at = |record: &[u8], at: usize| {
+        let bytes = record.get(at..at + 2)?;
+        Some(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+    };
+    // Each array: one byte of flags and type, a 16-bit unit count, then each unit's 16-bit length and bytes.
+    let mut at = ARRAY_COUNT + 1;
+    for _ in 0..arrays {
+        *record.get_mut(at)? &= !ARRAY_COMPLETENESS;
+        let units = length_at(&record, at + 1)?;
+        at += 3;
+        for _ in 0..units {
+            at += 2 + length_at(&record, at)?;
+        }
+    }
+    (at <= record.len()).then_some(record)
 }
 
 /// ffprobe's streams with `extradata_hash`, as raw JSON values.
@@ -201,6 +303,7 @@ fn make(
     plan: &Plan,
     probe: &Probe,
     args: &[String],
+    kept: Kept,
     temp: &Path,
     progress: &(dyn Fn(Progress) + Sync),
     cancellation: &Cancellation,
@@ -229,10 +332,9 @@ fn make(
         bail!("ffmpeg: {}", message.trim());
     }
     // A run that exited 0 but printed errors skipped something; the candidate can't be trusted.
-    if !message.trim().is_empty() {
+    if let Some(problem) = first_problem(&message, kept) {
         return keep(format!(
-            "ffmpeg reported a problem while writing the candidate: {}",
-            message.lines().next().unwrap_or_default().trim()
+            "ffmpeg reported a problem while writing the candidate: {problem}"
         ));
     }
     Ok(())
@@ -291,7 +393,15 @@ pub(crate) fn audio(
     }
     // Read cleanly before encoding, so a damaged original is kept rather than failing the encode.
     let source_hash = audio_hash(&plan.input, cancellation)?;
-    make(plan, &before, &args, temp, progress, cancellation)?;
+    make(
+        plan,
+        &before,
+        &args,
+        Kept::Everything,
+        temp,
+        progress,
+        cancellation,
+    )?;
     prove_audio(&plan.input, temp, &before, Some(source_hash), cancellation)
 }
 
@@ -350,9 +460,120 @@ fn prove_audio(
     expect_equal("the sample hash", &hash, &audio_hash(temp, cancellation)?)
 }
 
+/// Which of the source's streams a remux carries over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Everything,
+    /// "Remove audio": video, subtitles, and attachments. Data tracks (a phone's motion and depth info) stay behind
+    /// too: ffmpeg can't copy most of them, and the original keeps them. It writes a camera's timecode track again
+    /// from the timecode tag.
+    NoAudio,
+}
+
+impl Kept {
+    /// `-map` options that pick these streams, in the same order from the source and from the copy.
+    fn maps(self) -> &'static [&'static str] {
+        match self {
+            Self::Everything => &["-map", "0"],
+            Self::NoAudio => &["-map", "0:v", "-map", "0:s?", "-map", "0:t?"],
+        }
+    }
+    fn has(self, codec_type: &str) -> bool {
+        self == Self::Everything || matches!(codec_type, "video" | "subtitle" | "attachment")
+    }
+    /// `probe` with only these streams. Without its audio a file may rightly be shorter, so its duration no
+    /// longer says anything; the packet hashes cover every frame's time.
+    fn of(self, probe: &Probe) -> Probe {
+        let mut kept = probe.clone();
+        if self == Self::NoAudio {
+            kept.streams.retain(|s| self.has(&s.codec_type));
+            kept.format.duration = None;
+        }
+        kept
+    }
+}
+
+/// "Remove audio": the file's own container with every audio track gone and the rest copied, proved like
+/// `remux`. `Ok(false)` means there was no audio, and nothing was written.
+pub(crate) fn without_audio(
+    plan: &Plan,
+    temp: &Path,
+    progress: &(dyn Fn(Progress) + Sync),
+    cancellation: &Cancellation,
+) -> Result<bool> {
+    let before = probe_cancellable(&plan.input, cancellation)?;
+    if audio_streams(&before).next().is_none() {
+        return Ok(false);
+    }
+    let kept = Kept::NoAudio.of(&before);
+    if !kept
+        .streams
+        .iter()
+        .any(|s| s.codec_type == "video" && !attached(s))
+    {
+        bail!(super::NO_VIDEO_TRACK);
+    }
+    if let Some(s) = kept.streams.iter().find(|s| !fits(s, plan.target)) {
+        bail!(
+            "cannot preserve stream {} ({} / {}) in {}; original left intact",
+            s.index,
+            s.codec_type,
+            s.codec_name,
+            plan.target.extension()
+        );
+    }
+    let args = without_audio_args(&kept, plan.target);
+    make(
+        plan,
+        &before,
+        &args,
+        Kept::NoAudio,
+        temp,
+        progress,
+        cancellation,
+    )?;
+    prove_remux(
+        &plan.input,
+        temp,
+        &before,
+        None,
+        Kept::NoAudio,
+        plan.target,
+        cancellation,
+    )?;
+    Ok(true)
+}
+
+fn without_audio_args(kept: &Probe, target: Format) -> Vec<String> {
+    // Without `-copyts` ffmpeg moves the file's first timestamp to zero, and that is often the audio's (AAC and
+    // Opus start a little before the picture), so the picture would shift.
+    let mut args: Vec<String> = ["-copyts", "-map_metadata", "0", "-map_chapters", "0"]
+        .map(Into::into)
+        .to_vec();
+    for (output_index, stream) in kept.streams.iter().enumerate() {
+        args.extend(["-map".into(), format!("0:{}", stream.index)]);
+        args.extend(disposition_args(output_index, stream));
+    }
+    args.extend(["-c".into(), "copy".into()]);
+    if matches!(target, Format::Mp4 | Format::Mov) {
+        // `-write_btrt 0`: ffmpeg otherwise adds a bitrate box inside an MP4 subtitle's format description, which
+        // changes it (measured, 8.0).
+        args.extend(
+            [
+                "-movflags",
+                "+faststart+use_metadata_tags",
+                "-write_btrt",
+                "0",
+            ]
+            .map(Into::into),
+        );
+    }
+    args
+}
+
 /// A same-container remux: every stream copied. ffmpeg's hashes ignore timestamps, so the proof compares
 /// `framehash`'s per-packet lines (timestamps and packet bytes) and ffprobe's codec parameters and
-/// `extradata_hash`, on top of `validate`'s stream, chapter, duration, and tag checks.
+/// configuration, on top of `validate`'s stream, chapter, duration, and tag checks.
 pub(crate) fn remux(
     plan: &Plan,
     temp: &Path,
@@ -366,29 +587,44 @@ pub(crate) fn remux(
     }
     let args = super::encoding_args(&before, format, Preset::Normal, None)?;
     // Read cleanly before writing, so a damaged original is kept rather than failing the remux.
-    let source_packets = packet_hashes(&plan.input, cancellation)?;
-    make(plan, &before, &args, temp, progress, cancellation)?;
+    let source_packets = packet_hashes(&plan.input, Kept::Everything, cancellation)?;
+    make(
+        plan,
+        &before,
+        &args,
+        Kept::Everything,
+        temp,
+        progress,
+        cancellation,
+    )?;
     prove_remux(
         &plan.input,
         temp,
         &before,
         Some(source_packets),
+        Kept::Everything,
         format,
         cancellation,
     )
 }
 
 /// Checks the remuxed candidate at `temp` against the original at `input` (`before` is the original's probe;
-/// `source_packets` is its packet fingerprint if the caller already has it).
+/// `source_packets` is its packet fingerprint if the caller already has it, and `kept` the streams the candidate
+/// should hold).
 fn prove_remux(
     input: &Path,
     temp: &Path,
     before: &Probe,
     source_packets: Option<(u64, u64, u64)>,
+    kept: Kept,
     format: Format,
     cancellation: &Cancellation,
 ) -> Result<()> {
     let after = probe_cancellable(temp, cancellation)?;
+    if kept == Kept::NoAudio && audio_streams(&after).next().is_some() {
+        return keep("the candidate still has audio");
+    }
+    let (before, after) = (&kept.of(before), kept.of(&after));
     validate(before, &after, format).map_err(keep_because("the candidate lost something"))?;
     for (index, (a, b)) in before.streams.iter().zip(&after.streams).enumerate() {
         if a.codec_name != b.codec_name {
@@ -398,9 +634,9 @@ fn prove_remux(
     cancellation.check()?;
     let source_lines = match source_packets {
         Some(lines) => lines,
-        None => packet_hashes(input, cancellation)?,
+        None => packet_hashes(input, kept, cancellation)?,
     };
-    let candidate_lines = packet_hashes(temp, cancellation)?;
+    let candidate_lines = packet_hashes(temp, kept, cancellation)?;
     if source_lines != candidate_lines {
         return keep("the packets differ after the remux (timestamps or packet bytes)");
     }
@@ -409,11 +645,21 @@ fn prove_remux(
         codec_parameters(input, cancellation)?,
         codec_parameters(temp, cancellation)?,
     );
-    for (index, (a, b)) in source.iter().zip(&rebuilt).enumerate() {
+    let of_kept = |s: &&serde_json::Value| s["codec_type"].as_str().is_some_and(|t| kept.has(t));
+    let pairs = source
+        .iter()
+        .filter(of_kept)
+        .zip(rebuilt.iter().filter(of_kept));
+    for (index, (a, b)) in pairs.enumerate() {
         for key in CODEC_PARAMETER_KEYS {
             if a.get(key) != b.get(key) {
                 return keep(format!("stream {index}'s {key} differs after the remux"));
             }
+        }
+        if !same_codec_configuration((input, a), (temp, b), cancellation)? {
+            return keep(format!(
+                "stream {index}'s codec configuration differs after the remux"
+            ));
         }
     }
     Ok(())
@@ -482,7 +728,16 @@ mod tests {
             "copy",
             same.to_str().unwrap(),
         ]);
-        prove_remux(&source, &same, &before, None, Format::Mkv, &cancellation).unwrap();
+        prove_remux(
+            &source,
+            &same,
+            &before,
+            None,
+            Kept::Everything,
+            Format::Mkv,
+            &cancellation,
+        )
+        .unwrap();
         // `-output_ts_offset 1` moves every packet one second later; the stream hashes ignore timestamps.
         let shifted = path("shifted.mkv");
         ffmpeg(&[
@@ -497,7 +752,16 @@ mod tests {
             shifted.to_str().unwrap(),
         ]);
         let message = reason(
-            prove_remux(&source, &shifted, &before, None, Format::Mkv, &cancellation).unwrap_err(),
+            prove_remux(
+                &source,
+                &shifted,
+                &before,
+                None,
+                Kept::Everything,
+                Format::Mkv,
+                &cancellation,
+            )
+            .unwrap_err(),
         );
         assert!(message.contains("packets differ"), "{message}");
     }
@@ -561,7 +825,15 @@ mod tests {
             )
             .unwrap();
             assert!(status.success(), "{message}");
-            if let Err(error) = prove_remux(&source, &copy, &before, None, format, &cancellation) {
+            if let Err(error) = prove_remux(
+                &source,
+                &copy,
+                &before,
+                None,
+                Kept::Everything,
+                format,
+                &cancellation,
+            ) {
                 panic!("{extension}: {error:#}");
             }
         }
@@ -599,12 +871,24 @@ mod tests {
                 &relabeled,
                 &before,
                 None,
+                Kept::Everything,
                 Format::Mkv,
                 &Cancellation::default(),
             )
             .unwrap_err(),
         );
         assert!(message.contains("differ"), "{message}");
+    }
+
+    #[test]
+    fn a_false_opus_error_is_ignored_only_when_the_sound_is_dropped() {
+        let opus = "[opus @ 000001a7] Error parsing Opus packet header.\n";
+        assert_eq!(first_problem(opus, Kept::NoAudio), None);
+        assert_eq!(first_problem(opus, Kept::Everything), Some(opus.trim()));
+        let both = format!("{opus}[h264 @ 000001a7] no frame!\n");
+        let picture = Some("[h264 @ 000001a7] no frame!");
+        assert_eq!(first_problem(&both, Kept::NoAudio), picture);
+        assert_eq!(first_problem("", Kept::NoAudio), None);
     }
 
     #[test]
