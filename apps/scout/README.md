@@ -50,6 +50,7 @@ What you can search depends on what Windows exposes. On iPhone this generally me
 - In a terminal, run `scout.com devices "*.jpg"`. Add `--count` for totals without device or file names.
 
 Only an explicit device search starts discovery. Scout reads metadata in the background and keeps a bounded snapshot in RAM.
+Scout requests metadata in batches of up to 32 objects when supported and reads missing entries individually.
 Large, locked or inaccessible collections can return partial results. The service and search history never receive this list.
 Scout reads names and metadata only. Device files cannot be opened, previewed or copied from the popup.
 
