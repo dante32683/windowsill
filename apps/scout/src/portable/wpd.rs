@@ -1,5 +1,6 @@
-//! WPD metadata only. The caller owns the COM apartment. Keep objects on this worker,
+//! WPD metadata only. The caller owns the COM apartment. Keep device handles on this worker,
 //! close each device before the next, and never request a transfer during discovery.
+mod bulk;
 use super::Visitor;
 use anyhow::{Result, anyhow, ensure};
 use std::{
@@ -12,7 +13,7 @@ use windows::{
         Foundation::{GENERIC_READ, PROPERTYKEY, S_FALSE},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
     },
-    core::{HSTRING, PWSTR, w},
+    core::{HSTRING, Interface, PWSTR, w},
 };
 
 const ROOT: &str = "DEVICE"; // WPD_DEVICE_OBJECT_ID in PortableDevice.h.
@@ -74,6 +75,7 @@ fn keys(list: &[PROPERTYKEY]) -> Result<IPortableDeviceKeyCollection> {
 
 fn object_keys() -> Result<IPortableDeviceKeyCollection> {
     keys(&[
+        WPD_OBJECT_ID,
         WPD_OBJECT_CONTENT_TYPE,
         WPD_FUNCTIONAL_OBJECT_CATEGORY,
         WPD_OBJECT_ISSYSTEM,
@@ -172,6 +174,10 @@ fn read(
 ) -> Result<Option<Metadata>> {
     // SAFETY: worker-owned read-only properties, NUL-terminated ID and live key collection.
     let values = unsafe { props.GetValues(&HSTRING::from(id), wanted)? };
+    decode(&values)
+}
+
+fn decode(values: &IPortableDeviceValues) -> Result<Option<Metadata>> {
     // SAFETY: typed property getters on this object's live value bag. Optional flags can be absent.
     let (kind, storage, size) = unsafe {
         for key in [WPD_OBJECT_ISHIDDEN, WPD_OBJECT_ISSYSTEM] {
@@ -189,11 +195,11 @@ fn read(
         let size = values.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE).ok();
         (kind, storage, size)
     };
-    let name = text(&values, &WPD_OBJECT_ORIGINAL_FILE_NAME)
-        .or_else(|| text(&values, &WPD_OBJECT_NAME))
+    let name = text(values, &WPD_OBJECT_ORIGINAL_FILE_NAME)
+        .or_else(|| text(values, &WPD_OBJECT_NAME))
         .or_else(|| {
             storage
-                .then(|| text(&values, &WPD_STORAGE_DESCRIPTION))
+                .then(|| text(values, &WPD_STORAGE_DESCRIPTION))
                 .flatten()
         })
         .ok_or_else(|| anyhow!("Missing portable item name"))?;
@@ -242,6 +248,7 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
         let props = content.Properties()?;
         (content, props)
     };
+    let mut bulk = props.cast::<IPortableDevicePropertiesBulk>().ok();
     let mut queue = VecDeque::from([(ROOT.to_owned(), Location::Other)]);
     let mut remaining = QUEUE_BYTES;
     // Opaque IDs can be long. Retain only salted fingerprints to reject cycles and duplicates.
@@ -274,15 +281,13 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
             if fetched == 0 {
                 break;
             }
-            for i in 0..fetched as usize {
+            let allowed = (MAX_OBJECTS - attempts).min(fetched as usize);
+            let mut ids = Vec::with_capacity(fetched as usize);
+            for i in 0..allowed {
                 if visitor.stopped() {
                     return Ok(false);
                 }
                 attempts += 1;
-                if attempts > MAX_OBJECTS {
-                    visitor.partial();
-                    return Ok(true);
-                }
                 let Some(id) = batch.get(i) else {
                     visitor.partial();
                     continue;
@@ -291,7 +296,17 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
                     visitor.partial();
                     continue;
                 }
-                let item = match read(&props, &wanted, &id) {
+                ids.push(id);
+            }
+            let mut results = bulk::fetch(&mut bulk, &wanted, &ids, || visitor.stopped());
+            for id in ids {
+                if visitor.stopped() {
+                    return Ok(false);
+                }
+                let item = match results
+                    .remove(&id)
+                    .map_or_else(|| read(&props, &wanted, &id), Ok)
+                {
                     Ok(Some(item)) => item,
                     Ok(None) => continue,
                     Err(_) => {
@@ -321,6 +336,10 @@ fn walk(device: &IPortableDevice, visitor: &mut impl Visitor) -> Result<bool> {
                         visitor.partial();
                     }
                 }
+            }
+            if allowed < fetched as usize {
+                visitor.partial();
+                return Ok(true);
             }
             // A short final response can still contain IDs, all of which were handled above.
             if result == S_FALSE {
